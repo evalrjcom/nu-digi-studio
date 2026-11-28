@@ -128,3 +128,10 @@ The chord ruler above each beat ruler shows detected chord changes at their musi
 - Use **Edit → Harmony** at the playhead to generate chord voicings, arpeggios, or bass notes over detected chords. Enter the length in quarter-note beats, octave, inversion, and velocity. Arpeggios use the piano-roll snap subdivision. Confirm the note count to insert editable MIDI notes as one undoable edit.
 - Use **Edit → Piano Roll → Toggle Ghost Notes** to display notes from other tracks as a guide.
 - **File → Save Project with Media** creates a portable copy with one copy of each source file in a companion folder. Move the project and folder together.
+
+
+### Group editing, patterns, and clip edits
+
+- In the piano roll, Shift-drag over notes to select a range, or Ctrl-click to toggle individual notes. Drag a selected note to move the group. Delete and Quantize affect the selection, and **Edit → Piano Roll → Set Selection Velocity** sets a shared velocity.
+- Under **Edit → Patterns**, save the selected notes as a named pattern and insert copies at the playhead. Patterns are available for the current app session. Inserted notes are saved with the project. **Program Drum Steps** adds a 16-step kick, snare, and closed-hat pattern on a channel 10 track.
+- Under **Track → Audio**, edit a clip at the playhead to set sample-frame trim boundaries, fade lengths, and gain, or split the clip at the playhead. Use **Edit Clip Gain Automation** to enter source-frame and gain pairs. Gain interpolates between points during playback and export. The edits reference the original audio file. Newly saved projects use NDS format version 2; earlier projects can still be opened.

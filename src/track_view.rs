@@ -230,7 +230,7 @@ pub(super) fn handle(
 
 fn clip_end(clip: &wave::Clip, clock: &dyn Fn(u64) -> Tick) -> Tick {
     let start = tick_time(clock, clip.start, u64::MAX);
-    clock(start.saturating_add(clip.wave.length())).saturating_add(1)
+    clock(start.saturating_add(clip.length())).saturating_add(1)
 }
 
 pub(super) fn draw_tracks(frame: &Frame, model: &Model, preview: Option<WavePreview>) {
@@ -319,9 +319,9 @@ pub(super) fn draw_tracks(frame: &Frame, model: &Model, preview: Option<WavePrev
                 let visible = stop.min(end) - clip.start - begin;
                 for x in a..b {
                     let tick = begin + visible * (x - a) as u64 / (b - a) as u64;
-                    let peak_index = (u128::from(tick) * clip.wave.peaks.len() as u128
-                        / u128::from(stop - clip.start))
-                        as usize;
+                    let frame = u128::from(tick) * u128::from(clip.edit.last - clip.edit.first)
+                        / u128::from(stop - clip.start);
+                    let peak_index = (u128::from(clip.edit.first) + frame) as usize / 256;
                     let peak = clip.wave.peaks[peak_index.min(clip.wave.peaks.len() - 1)];
                     let height = (peak * 10.).ceil() as i32;
                     draw::draw_line(x, top + LANE / 2 - height, x, top + LANE / 2 + height);

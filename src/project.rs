@@ -1,6 +1,6 @@
 use crate::{
     song::{Result, Song},
-    wave::{Clip, Wave},
+    wave::{Clip, ClipEdit, Wave},
 };
 use std::{
     collections::HashMap,
@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-const MAGIC: &[u8] = b"NDS\x01";
+const MAGIC: &[u8] = b"NDS\x02";
 
 pub fn is_project(path: &Path) -> bool {
     path.extension()
@@ -48,7 +48,7 @@ pub fn save_with_media(song: &Song, path: &Path) -> Result<()> {
     }
     save_with_references(song, path, &references)?;
     if !references.is_empty() {
-        media.keep();
+        let _ = media.keep();
     }
     Ok(())
 }
@@ -79,6 +79,21 @@ fn save_with_references(
             let path = references.get(&clip.wave.path).unwrap_or(&clip.wave.path);
             let reference = path.strip_prefix(&root).unwrap_or(path);
             file.write_all(&clip.start.to_le_bytes())?;
+            let edit = &clip.edit;
+            for value in [
+                edit.first,
+                edit.last,
+                edit.fade_in,
+                edit.fade_out,
+                edit.gain,
+            ] {
+                file.write_all(&value.to_le_bytes())?;
+            }
+            file.write_all(&u32::try_from(edit.envelope.len())?.to_le_bytes())?;
+            for &(frame, gain) in edit.envelope.iter() {
+                file.write_all(&frame.to_le_bytes())?;
+                file.write_all(&gain.to_le_bytes())?;
+            }
             write_blob(
                 &mut file,
                 reference
@@ -94,9 +109,13 @@ fn save_with_references(
 
 pub fn open(path: &Path) -> Result<Song> {
     let file = std::fs::read(path)?;
-    let mut input = file
-        .strip_prefix(MAGIC)
-        .ok_or("Unsupported Nu-Digi-Studio project version.")?;
+    let (version, mut input) = if let Some(input) = file.strip_prefix(MAGIC) {
+        (2, input)
+    } else if let Some(input) = file.strip_prefix(b"NDS\x01") {
+        (1, input)
+    } else {
+        return Err("Unsupported Nu-Digi-Studio project version.".into());
+    };
     let mut song = Song::decode(read_blob(&mut input)?)?;
     let root = path.parent().unwrap_or(Path::new("."));
     let mut media = HashMap::new();
@@ -116,6 +135,27 @@ pub fn open(path: &Path) -> Result<Song> {
         for _ in 0..read_length(&mut input)? {
             let mut tick = [0; 8];
             input.read_exact(&mut tick)?;
+            let edit = if version == 2 {
+                let mut edit = ClipEdit {
+                    first: read_u32(&mut input)?,
+                    last: read_u32(&mut input)?,
+                    fade_in: read_u32(&mut input)?,
+                    fade_out: read_u32(&mut input)?,
+                    gain: read_u32(&mut input)?,
+                    envelope: Arc::default(),
+                };
+                let count = read_u32(&mut input)?;
+                if count > 1024 {
+                    return Err("Audio clip has too many automation points.".into());
+                }
+                edit.envelope = (0..count)
+                    .map(|_| Ok((read_u32(&mut input)?, read_u32(&mut input)?)))
+                    .collect::<Result<Vec<_>>>()?
+                    .into();
+                Some(edit)
+            } else {
+                None
+            };
             let reference = root.join(std::str::from_utf8(read_blob(&mut input)?)?);
             let wave: &Arc<Wave> = match media.entry(reference.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -124,7 +164,12 @@ pub fn open(path: &Path) -> Result<Song> {
                         .map_err(|err| format!("{}: {err}", reference.display()))?,
                 ),
             };
+            let edit = edit.unwrap_or_else(|| ClipEdit::full(wave));
+            if !edit.valid(wave) {
+                return Err("Audio clip settings exceed the source bounds.".into());
+            }
             track.clips.push(Clip {
+                edit,
                 start: u64::from_le_bytes(tick),
                 wave: wave.clone(),
             });
@@ -154,9 +199,13 @@ fn write_blob(output: &mut impl Write, bytes: &[u8]) -> Result<()> {
 }
 
 fn read_length(input: &mut &[u8]) -> Result<usize> {
+    Ok(read_u32(input)? as usize)
+}
+
+fn read_u32(input: &mut &[u8]) -> Result<u32> {
     let mut length = [0; 4];
     input.read_exact(&mut length)?;
-    Ok(u32::from_le_bytes(length) as usize)
+    Ok(u32::from_le_bytes(length))
 }
 
 fn read_blob<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
@@ -194,16 +243,9 @@ mod tests {
         let mut song = Song::new();
         let mut track = crate::song::Track::default();
         track.rename("Audio");
-        track.clips.extend([
-            Clip {
-                start: 0,
-                wave: sample.clone(),
-            },
-            Clip {
-                start: 480,
-                wave: sample,
-            },
-        ]);
+        track
+            .clips
+            .extend([Clip::new(0, sample.clone()), Clip::new(480, sample)]);
         track.bus.set_pan(0);
         song.tracks.push(track);
         let portable_dir = tempfile::tempdir().unwrap();
@@ -216,6 +258,39 @@ mod tests {
             .wave
             .path
             .starts_with(portable_dir.path().canonicalize().unwrap()));
+        // A version 1 project has timing and source paths without clip edits.
+        let legacy_path = dir.path().join("legacy.nds");
+        let mut legacy = b"NDS\x01".to_vec();
+        write_blob(&mut legacy, &song.encode_project_midi().unwrap()).unwrap();
+        for track in &song.tracks {
+            legacy.extend([0; 9]);
+            legacy.extend((track.clips.len() as u32).to_le_bytes());
+            for clip in &track.clips {
+                legacy.extend(clip.start.to_le_bytes());
+                write_blob(&mut legacy, b"source.wav").unwrap();
+            }
+        }
+        std::fs::write(&legacy_path, legacy).unwrap();
+        assert_eq!(
+            open(&legacy_path).unwrap().tracks[1].clips[0].edit.last,
+            2205
+        );
+
+        let mut edited = song.clone();
+        let edit = &mut edited.tracks[1].clips[0].edit;
+        edit.first = 100;
+        edit.last = 500;
+        edit.fade_in = 50;
+        edit.gain = 50;
+        edit.envelope = vec![(100, 0), (300, 100)].into();
+        let edited_path = dir.path().join("edited.nds");
+        save(&edited, &edited_path).unwrap();
+        let edited = open(&edited_path).unwrap();
+        let clip = &edited.tracks[1].clips[0];
+        assert_eq!((clip.edit.first, clip.edit.last), (100, 500));
+        assert_eq!(clip.edit.level(0.0), 0.0);
+        assert_eq!(clip.edit.level(50.0), 0.125);
+        assert_eq!(clip.edit.level(200.0), 0.5);
         let path = dir.path().join("project.nds");
         save(&song, &path).unwrap();
         let loaded = open(&path).unwrap();

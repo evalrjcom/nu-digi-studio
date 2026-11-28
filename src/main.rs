@@ -58,6 +58,13 @@ struct GridPoint {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    SelectNotes(GridPoint, GridPoint),
+    ToggleNote(GridPoint),
+    GroupVelocity,
+    SavePattern,
+    InsertPattern,
+    ProgramDrums,
+
     GenerateHarmony(u8),
     ToggleGhosts,
     New,
@@ -72,6 +79,9 @@ enum Action {
     ImportOrcPool,
     RepeatWave,
     MoveWave(usize, usize, Option<Tick>),
+    EditWave,
+    WaveEnvelope,
+    SplitWave,
     WaveSnap(track_view::Snap),
     DeleteWave(usize, usize),
     Quit,
@@ -125,7 +135,15 @@ enum Action {
     MoveNote(GridPoint, GridPoint),
 }
 
+struct Pattern {
+    ppq: u16,
+    notes: Vec<Note>,
+}
+
 struct Model {
+    note_group: Vec<usize>,
+    patterns: std::collections::BTreeMap<String, Pattern>,
+
     ghost_notes: bool,
     wave_snap: track_view::Snap,
     effects: Arc<effects::Levels>,
@@ -177,6 +195,8 @@ impl Model {
     fn new() -> Self {
         let song = Song::new();
         Self {
+            note_group: Vec::new(),
+            patterns: Default::default(),
             ghost_notes: false,
             wave_snap: track_view::Snap::Beat,
             step: u64::from(song.ppq) / 4,
@@ -247,6 +267,7 @@ impl Model {
             into.push(std::mem::replace(&mut self.song, song));
             self.track = self.track.min(self.song.tracks.len() - 1);
             self.selected = None;
+            self.note_group.clear();
             self.dirty = true;
         }
     }
@@ -260,6 +281,7 @@ impl Model {
         self.dirty = dirty;
         self.track = 0;
         self.selected = None;
+        self.note_group.clear();
         self.undo.clear();
         self.redo.clear();
         self.view_beat = 0;
@@ -423,6 +445,26 @@ impl Ui {
                 None,
                 Action::CountSound(rhythm::Pattern::SideStick),
             ),
+            (
+                "Edit/Piano Roll/Set Selection Velocity…",
+                None,
+                Action::GroupVelocity,
+            ),
+            (
+                "Edit/Patterns/Save Selection as Pattern…",
+                None,
+                Action::SavePattern,
+            ),
+            (
+                "Edit/Patterns/Insert Pattern at Playhead…",
+                None,
+                Action::InsertPattern,
+            ),
+            (
+                "Edit/Patterns/Program Drum Steps…",
+                None,
+                Action::ProgramDrums,
+            ),
             ("Edit/Delete Note", None, Action::DeleteNote),
             (
                 "Edit/Harmony/Generate Chords…",
@@ -469,6 +511,17 @@ impl Ui {
                 "Track/WAV Snap/Bar",
                 None,
                 Action::WaveSnap(track_view::Snap::Bar),
+            ),
+            ("Track/Audio/Edit Clip at Playhead…", None, Action::EditWave),
+            (
+                "Track/Audio/Edit Clip Gain Automation…",
+                None,
+                Action::WaveEnvelope,
+            ),
+            (
+                "Track/Audio/Split Clip at Playhead",
+                None,
+                Action::SplitWave,
             ),
             ("Track/Add Track", None, Action::AddTrack),
             ("Track/Remove Track", None, Action::RemoveTrack),
@@ -681,15 +734,24 @@ impl Ui {
                     if app::event_mouse_button() == MouseButton::Right {
                         tx.send(Action::Grid(point, true));
                     } else if app::event_mouse_button() == MouseButton::Left {
-                        drag = Some(point);
+                        if app::event_state().contains(fltk::enums::Shortcut::Ctrl) {
+                            tx.send(Action::ToggleNote(point));
+                        } else {
+                            drag = Some((
+                                point,
+                                app::event_state().contains(fltk::enums::Shortcut::Shift),
+                            ));
+                        }
                     }
                     true
                 }
                 Event::Drag => drag.is_some(),
                 Event::Released => {
-                    if let Some(start) = drag.take() {
+                    if let Some((start, select)) = drag.take() {
                         if let Some(end) = point() {
-                            if start.key == end.key
+                            if select {
+                                tx.send(Action::SelectNotes(start, end));
+                            } else if start.key == end.key
                                 && start.tick.abs_diff(end.tick)
                                     < handle_model.try_borrow().map_or(1, |model| model.step)
                             {
@@ -1446,7 +1508,7 @@ fn draw_grid(grid: &Frame, model: &Model) {
         let bottom = y + RULER + (row + 1) * height / ROWS;
         let color = if ghost {
             Color::from_rgb(91, 105, 127)
-        } else if model.selected.as_ref() == Some(note) {
+        } else if model.selected.as_ref() == Some(note) || model.note_group.contains(&note.on) {
             Color::from_rgb(255, 204, 111)
         } else {
             ACCENT
@@ -1726,6 +1788,7 @@ fn apply(
                 model.checkpoint();
                 model.song = revised;
                 model.selected = None;
+                model.note_group.clear();
                 model.fit_pitch();
             }
         }
@@ -1848,6 +1911,7 @@ fn apply(
             if index < model.song.tracks.len() {
                 model.track = index;
                 model.selected = None;
+                model.note_group.clear();
                 model.fit_pitch();
                 if model.song.tracks[index].is_audio() && !model.mixer {
                     model.track_view = true;
@@ -1980,10 +2044,7 @@ fn apply(
                 let mut track = song::Track::default();
                 let name = path.file_stem().unwrap_or_default().to_string_lossy();
                 track.rename(&name);
-                track.clips.push(wave::Clip {
-                    start: model.playhead,
-                    wave,
-                });
+                track.clips.push(wave::Clip::new(model.playhead, wave));
                 tracks.push(track);
             }
             model.checkpoint();
@@ -1992,6 +2053,7 @@ fn apply(
             model.mixer_scroll = model.track;
             model.song.tracks.extend(tracks);
             model.selected = None;
+            model.note_group.clear();
             model.track_view = true;
             model.mixer = false;
             ui.status.set_label(if pool {
@@ -2058,6 +2120,103 @@ fn apply(
                 model.song.tracks[track].clips[clip].start = start;
                 model.track = track;
                 model.selected = None;
+                model.note_group.clear();
+            }
+        }
+        Action::EditWave | Action::SplitWave | Action::WaveEnvelope => {
+            let clock = model.song.tempo_clock();
+            let now = tick_time(&clock, model.playhead, u64::MAX);
+            let clips = &model.song.tracks[model.track].clips;
+            let (index, clip) = clips
+                .iter()
+                .enumerate()
+                .rfind(|(_, clip)| {
+                    let start = tick_time(&clock, clip.start, u64::MAX);
+                    now >= start && now - start < clip.length()
+                })
+                .ok_or("Place the playhead inside an audio clip on the selected track.")?;
+            let mut clip = clip.clone();
+            if matches!(action, Action::WaveEnvelope) {
+                let current = clip
+                    .edit
+                    .envelope
+                    .iter()
+                    .map(|(frame, gain)| format!("{frame}:{gain}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let Some(input) = dialog::input_default(
+                    "Gain points as source-frame:percent, separated by spaces. Leave blank to clear.",
+                    &current,
+                ) else { return Ok(true) };
+                let points = input
+                    .split_whitespace()
+                    .map(|part| {
+                        let (frame, gain) = part
+                            .split_once(':')
+                            .ok_or("Use source-frame:percent pairs.")?;
+                        Ok((frame.parse::<u32>()?, gain.parse::<u32>()?))
+                    })
+                    .collect::<song::Result<Vec<_>>>()?;
+                clip.edit.envelope = points.into();
+                if !clip.edit.valid(&clip.wave) {
+                    return Err(
+                        "Use up to 1024 increasing source frames and gains from 0–400%.".into(),
+                    );
+                }
+                model.checkpoint();
+                model.song.tracks[model.track].clips[index] = clip;
+            } else if matches!(action, Action::EditWave) {
+                let edit = &clip.edit;
+                let Some(input) = dialog::input_default(
+                    "Source start/end frames, fade-in/out frames, and gain percent (0–400)",
+                    &format!(
+                        "{} {} {} {} {}",
+                        edit.first, edit.last, edit.fade_in, edit.fade_out, edit.gain
+                    ),
+                ) else {
+                    return Ok(true);
+                };
+                let values = input
+                    .split_whitespace()
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let [first, last, fade_in, fade_out, gain] = values.as_slice() else {
+                    return Err("Enter five whole numbers.".into());
+                };
+                clip.edit = wave::ClipEdit {
+                    first: *first,
+                    last: *last,
+                    fade_in: *fade_in,
+                    fade_out: *fade_out,
+                    gain: *gain,
+                    envelope: clip.edit.envelope.clone(),
+                };
+                if !clip.edit.valid(&clip.wave) {
+                    return Err(
+                        "Trim and fades must fit within the source and gain must be 0–400%.".into(),
+                    );
+                }
+                model.checkpoint();
+                model.song.tracks[model.track].clips[index] = clip;
+            } else {
+                let micros = now - tick_time(&clock, clip.start, u64::MAX);
+                let relative = (u128::from(micros) * u128::from(clip.wave.rate) / 1_000_000) as u32;
+                let boundary = clip.edit.first.saturating_add(relative);
+                if boundary <= clip.edit.first || boundary >= clip.edit.last {
+                    return Err("Move the playhead farther inside the clip.".into());
+                }
+                let mut right = clip.clone();
+                right.start = model.playhead;
+                right.edit.first = boundary;
+                right.edit.fade_in = 0;
+                right.edit.fade_out = right.edit.fade_out.min(right.edit.last - boundary);
+                clip.edit.last = boundary;
+                clip.edit.fade_in = clip.edit.fade_in.min(boundary - clip.edit.first);
+                clip.edit.fade_out = 0;
+                model.checkpoint();
+                let clips = &mut model.song.tracks[model.track].clips;
+                clips[index] = clip;
+                clips.insert(index + 1, right);
             }
         }
         Action::DeleteWave(track, clip) => {
@@ -2123,12 +2282,14 @@ fn apply(
             model.track_scroll = model.track;
             model.mixer_scroll = model.track;
             model.selected = None;
+            model.note_group.clear();
         }
         Action::RemoveTrack => {
             model.checkpoint();
             model.song.remove_track(model.track);
             model.track = model.track.min(model.song.tracks.len() - 1);
             model.selected = None;
+            model.note_group.clear();
         }
         Action::FocusCell(index, col) => {
             model.column = col;
@@ -2183,6 +2344,7 @@ fn apply(
             model.save_undo();
             model.track = index;
             model.selected = None;
+            model.note_group.clear();
             let track = &mut model.song.tracks[index];
             match col {
                 1 => track.rename(input.trim()),
@@ -2284,6 +2446,7 @@ fn apply(
                 track.set_setting(Some(0), (bank % 128) as u8);
                 track.set_setting(None, program as u8);
                 model.selected = None;
+                model.note_group.clear();
                 live_edit(
                     model,
                     vec![
@@ -2317,6 +2480,7 @@ fn apply(
             model.song.set_tempo(bpm);
             live_edit(model, Vec::new(), true);
             model.selected = None;
+            model.note_group.clear();
         }
         Action::ScrollTime(beat) => {
             model.follow_playhead = false;
@@ -2613,6 +2777,7 @@ fn apply(
                     );
                     model.fit_pitch();
                     model.selected = None;
+                    model.note_group.clear();
                     model.view_beat = 0;
                     if dropped == 0 {
                         ui.status.set_label("MIDI take added.");
@@ -2724,18 +2889,152 @@ fn apply(
                     model.song.tracks[model.track].add_note(start, end, key, *velocity);
                 }
                 model.selected = None;
+                model.note_group.clear();
                 model.fit_pitch();
+            }
+        }
+        Action::SelectNotes(a, b) => {
+            let start = a.tick.min(b.tick);
+            let end = a.tick.max(b.tick).saturating_add(1);
+            let pitches = a.key.min(b.key)..=a.key.max(b.key);
+            model.selected = None;
+            model.note_group = model
+                .notes
+                .iter()
+                .filter(|note| note.start < end && note.end > start && pitches.contains(&note.key))
+                .map(|note| note.on)
+                .collect();
+        }
+        Action::ToggleNote(point) => {
+            if let Some(note) = model.hit(point) {
+                if let Some(selected) = model.selected.take() {
+                    model.note_group.push(selected.on);
+                }
+                if let Some(index) = model.note_group.iter().position(|&on| on == note.on) {
+                    model.note_group.remove(index);
+                } else {
+                    model.note_group.push(note.on);
+                }
+            }
+        }
+        Action::GroupVelocity => {
+            let notes = selected_notes(model);
+            if notes.is_empty() {
+                return Err("Select one or more notes first.".into());
+            }
+            if let Some(input) = dialog::input_default("Velocity (1–127)", "96") {
+                let velocity = input.trim().parse::<u8>()?;
+                if !(1..=127).contains(&velocity) {
+                    return Err("Velocity must be from 1 to 127.".into());
+                }
+                change_selection(
+                    model,
+                    notes
+                        .into_iter()
+                        .map(|note| Note { velocity, ..note })
+                        .collect(),
+                )?;
+            }
+        }
+        Action::SavePattern => {
+            let mut notes = selected_notes(model);
+            let start = notes
+                .iter()
+                .map(|note| note.start)
+                .min()
+                .ok_or("Select notes to save as a pattern.")?;
+            if let Some(name) = dialog::input_default("Pattern name", "Pattern 1") {
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err("Enter a pattern name.".into());
+                }
+                for note in &mut notes {
+                    note.start -= start;
+                    note.end -= start;
+                }
+                model.patterns.insert(
+                    name.into(),
+                    Pattern {
+                        ppq: model.song.ppq,
+                        notes,
+                    },
+                );
+                ui.status
+                    .set_label(&format!("Saved pattern ‘{name}’ for this session."));
+            }
+        }
+        Action::InsertPattern => {
+            if model.song.tracks[model.track].is_audio() {
+                return Err("Select a MIDI track.".into());
+            }
+            let names = model.patterns.keys().cloned().collect::<Vec<_>>();
+            let default = names.first().ok_or("Save a pattern first.")?;
+            if let Some(name) = dialog::input_default(
+                &format!("Available patterns: {}", names.join(", ")),
+                default,
+            ) {
+                let pattern = model
+                    .patterns
+                    .get(name.trim())
+                    .ok_or("Pattern not found.")?;
+                let scale = |tick: Tick| {
+                    let t = u128::from(tick) * u128::from(model.song.ppq) / u128::from(pattern.ppq);
+                    model
+                        .playhead
+                        .saturating_add(t.min(u128::from(Tick::MAX)) as Tick)
+                };
+                let notes = pattern
+                    .notes
+                    .iter()
+                    .map(|n| {
+                        let start = scale(n.start);
+                        (
+                            start,
+                            scale(n.end).max(start.saturating_add(1)),
+                            n.key,
+                            n.velocity,
+                        )
+                    })
+                    .collect();
+                insert_notes(model, notes)?;
+            }
+        }
+        Action::ProgramDrums => {
+            let track = &model.song.tracks[model.track];
+            if track.is_audio() || track.channel != 9 {
+                return Err("Select a percussion track on MIDI channel 10.".into());
+            }
+            if let Some(input) = dialog::input_default(
+                "Enter 16 steps for kick, snare and closed hat, separated by /. Use x for hit and . for rest.",
+                "x...x...x...x.../....x.......x.../x.x.x.x.x.x.x.x."
+            ) {
+                let rows = input.split('/').map(str::trim).collect::<Vec<_>>();
+                if rows.len() != 3 || rows.iter().any(|row| row.len() != 16 || !row.bytes().all(|b| matches!(b, b'x' | b'.'))) {
+                    return Err("Use three 16-step rows containing only x and .".into());
+                }
+                let ppq = u64::from(model.song.ppq);
+                let origin = model.playhead;
+                let mut notes = Vec::new();
+                for (key, row) in [36, 38, 42].into_iter().zip(rows) {
+                    for (index, _) in row.bytes().enumerate().filter(|&(_, hit)| hit == b'x') {
+                        let start = origin.saturating_add(index as u64 * ppq / 4);
+                        notes.push((start, start.saturating_add((ppq / 8).max(1)), key, if key == 42 { 78 } else { 105 }));
+                    }
+                }
+                insert_notes(model, notes)?;
             }
         }
         Action::Grid(point, delete) => {
             if model.song.tracks[model.track].is_audio() {
                 return Err("Select a MIDI track to enter notes.".into());
             }
+            model.note_group.clear();
             if let Some(note) = model.hit(point) {
                 if delete {
                     model.checkpoint();
                     model.song.tracks[model.track].delete_note(note);
                     model.selected = None;
+                    model.note_group.clear();
                 } else {
                     model.selected = Some(note);
                 }
@@ -2759,24 +3058,50 @@ fn apply(
             }
         }
         Action::MoveNote(from, to) => {
-            if let Some(note) = model.hit(from) {
-                let start = note
+            if let Some(anchor) = model.hit(from) {
+                let notes = if model.note_group.contains(&anchor.on) {
+                    selected_notes(model)
+                } else {
+                    model.note_group.clear();
+                    model.selected = Some(anchor);
+                    vec![anchor]
+                };
+                let target = anchor
                     .start
                     .saturating_add_signed(to.tick as i64 - from.tick as i64);
-                let start = (start + model.step / 2) / model.step * model.step;
-                let key = (i16::from(note.key) + i16::from(to.key) - i16::from(from.key))
-                    .clamp(0, 127) as u8;
-                update_note(
-                    model,
-                    note,
+                let target = (target.saturating_add(model.step / 2)) / model.step * model.step;
+                let delta = i128::from(target) - i128::from(anchor.start);
+                let pitch = i16::from(to.key) - i16::from(from.key);
+                let moved = notes
+                    .into_iter()
+                    .map(|note| {
+                        let start = Tick::try_from(i128::from(note.start) + delta)?;
+                        let end = Tick::try_from(i128::from(note.end) + delta)?;
+                        let key = u8::try_from(i16::from(note.key) + pitch)?;
+                        Ok(Note {
+                            start,
+                            end,
+                            key,
+                            ..note
+                        })
+                    })
+                    .collect::<Result<Vec<_>, std::num::TryFromIntError>>()?;
+                change_selection(model, moved)?;
+            }
+        }
+        Action::SnapNote if !model.note_group.is_empty() => {
+            let notes = selected_notes(model)
+                .into_iter()
+                .map(|note| {
+                    let start = note.start.saturating_add(model.step / 2) / model.step * model.step;
                     Note {
                         start,
-                        end: start + (note.end - note.start).max(1),
-                        key,
+                        end: start.saturating_add(note.end - note.start),
                         ..note
-                    },
-                )?;
-            }
+                    }
+                })
+                .collect();
+            change_selection(model, notes)?;
         }
         Action::ApplyNote | Action::SnapNote => {
             let note = model.selected.ok_or("Select a note first.")?;
@@ -2808,13 +3133,86 @@ fn apply(
             update_note(model, note, changed)?;
         }
         Action::DeleteNote => {
-            if let Some(note) = model.selected.take() {
+            let notes = selected_notes(model);
+            if !notes.is_empty() {
                 model.checkpoint();
-                model.song.tracks[model.track].delete_note(note);
+                model.song.tracks[model.track].delete_notes(&notes);
+                model.selected = None;
+                model.note_group.clear();
             }
         }
     }
     Ok(true)
+}
+
+fn selected_notes(model: &Model) -> Vec<Note> {
+    if model.note_group.is_empty() {
+        model.selected.into_iter().collect()
+    } else {
+        model
+            .notes
+            .iter()
+            .filter(|note| model.note_group.contains(&note.on))
+            .copied()
+            .collect()
+    }
+}
+
+fn notes_overlap(a: &Note, b: &Note) -> bool {
+    a.channel == b.channel && a.key == b.key && a.start < b.end && b.start < a.end
+}
+
+fn change_selection(model: &mut Model, changed: Vec<Note>) -> song::Result<()> {
+    if changed
+        .iter()
+        .any(|note| note.key > 127 || note.end <= note.start)
+    {
+        return Err("The move goes outside the MIDI range.".into());
+    }
+    let edited: std::collections::HashSet<_> = changed.iter().map(|note| note.on).collect();
+    let original = &model.notes;
+    for (index, note) in changed.iter().enumerate() {
+        if changed[..index]
+            .iter()
+            .chain(original.iter().filter(|old| !edited.contains(&old.on)))
+            .any(|other| notes_overlap(note, other))
+        {
+            return Err("This edit would overlap notes of the same pitch and channel.".into());
+        }
+    }
+    if changed.is_empty() || changed.iter().all(|note| original.contains(note)) {
+        return Ok(());
+    }
+    model.checkpoint();
+    for &note in &changed {
+        model.song.tracks[model.track].change_note(note);
+    }
+    if let Some(selected) = &mut model.selected {
+        if let Some(note) = changed.iter().find(|note| note.on == selected.on) {
+            *selected = *note;
+        }
+    }
+    Ok(())
+}
+
+fn insert_notes(model: &mut Model, notes: Vec<(Tick, Tick, u8, u8)>) -> song::Result<()> {
+    let mut planned = model.song.tracks[model.track].clone();
+    let mut existing = planned.notes();
+    for (start, end, key, velocity) in notes {
+        if start >= end {
+            return Err("The pattern extends beyond the timeline.".into());
+        }
+        let note = planned.add_note(start, end, key, velocity);
+        if existing.iter().any(|other| notes_overlap(&note, other)) {
+            return Err("The pattern would overlap notes of the same pitch and channel.".into());
+        }
+        existing.push(note);
+    }
+    model.checkpoint();
+    model.song.tracks[model.track] = planned;
+    model.selected = None;
+    model.note_group.clear();
+    Ok(())
 }
 
 fn update_note(model: &mut Model, original: Note, changed: Note) -> song::Result<()> {

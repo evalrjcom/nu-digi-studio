@@ -14,12 +14,92 @@ pub struct Wave {
 pub struct Clip {
     pub start: Tick,
     pub wave: Arc<Wave>,
+    pub edit: ClipEdit,
 }
 
 pub struct PlaybackClip {
     pub track: usize,
     pub micros: i128,
     pub wave: Arc<Wave>,
+    pub edit: ClipEdit,
+}
+
+#[derive(Clone)]
+pub struct ClipEdit {
+    pub first: u32,
+    pub last: u32,
+    pub fade_in: u32,
+    pub fade_out: u32,
+    pub gain: u32,
+    pub envelope: Arc<[(u32, u32)]>,
+}
+
+impl Clip {
+    pub fn new(start: Tick, wave: Arc<Wave>) -> Self {
+        let edit = ClipEdit::full(&wave);
+        Self { start, wave, edit }
+    }
+
+    pub fn length(&self) -> u64 {
+        (u64::from(self.edit.last - self.edit.first) * 1_000_000)
+            .div_ceil(u64::from(self.wave.rate))
+    }
+}
+
+impl ClipEdit {
+    pub fn full(wave: &Wave) -> Self {
+        Self {
+            first: 0,
+            last: wave.samples.len() as u32,
+            fade_in: 0,
+            fade_out: 0,
+            gain: 100,
+            envelope: Arc::default(),
+        }
+    }
+
+    pub fn valid(&self, wave: &Wave) -> bool {
+        self.first < self.last
+            && self.last as usize <= wave.samples.len()
+            && self.fade_in <= self.last - self.first
+            && self.fade_out <= self.last - self.first
+            && self.gain <= 400
+            && self.envelope.len() <= 1024
+            && self
+                .envelope
+                .iter()
+                .all(|&(frame, gain)| frame as usize <= wave.samples.len() && gain <= 400)
+            && self.envelope.windows(2).all(|pair| pair[0].0 < pair[1].0)
+    }
+
+    pub fn level(&self, frame: f64) -> f32 {
+        let fade_in = if self.fade_in == 0 {
+            1.0
+        } else {
+            (frame / f64::from(self.fade_in)).clamp(0., 1.)
+        };
+        let fade_out = if self.fade_out == 0 {
+            1.0
+        } else {
+            ((f64::from(self.last - self.first) - frame) / f64::from(self.fade_out)).clamp(0., 1.)
+        };
+        let position = frame + f64::from(self.first);
+        let next = self
+            .envelope
+            .partition_point(|&(frame, _)| f64::from(frame) <= position);
+        let envelope = match (
+            next.checked_sub(1).and_then(|i| self.envelope.get(i)),
+            self.envelope.get(next),
+        ) {
+            (Some(&(a, gain_a)), Some(&(b, gain_b))) => {
+                let ratio = (position - f64::from(a)) / f64::from(b - a);
+                (1. - ratio) * f64::from(gain_a) + ratio * f64::from(gain_b)
+            }
+            (Some(&(_, gain)), None) | (None, Some(&(_, gain))) => f64::from(gain),
+            (None, None) => 100.,
+        };
+        (fade_in.min(fade_out) * f64::from(self.gain) * envelope / 10_000.) as f32
+    }
 }
 
 impl Wave {
@@ -49,10 +129,6 @@ impl Wave {
                 .ok_or("Missing embedded WAVE form.")?;
         }
         Err("This ORC has no embedded WAVE form.".into())
-    }
-
-    pub fn length(&self) -> u64 {
-        (self.samples.len() as u64 * 1_000_000).div_ceil(u64::from(self.rate))
     }
 
     pub fn sample(&self, frame: f64) -> [f32; 2] {
@@ -161,6 +237,6 @@ mod tests {
         std::fs::write(&path, orc).unwrap();
         let recovered = Wave::open_orc_pool(&path).unwrap();
         assert_eq!(recovered.samples, vec![[0.5, 0.5]]);
-        assert_eq!(recovered.length(), 125);
+        assert_eq!(Clip::new(0, recovered).length(), 125);
     }
 }

@@ -300,6 +300,17 @@ impl Track {
         self.events.remove(note.on.min(note.off));
     }
 
+    pub fn delete_notes(&mut self, notes: &[Note]) {
+        let events: std::collections::HashSet<_> =
+            notes.iter().flat_map(|note| [note.on, note.off]).collect();
+        let mut index = 0;
+        self.events.retain(|_| {
+            let keep = !events.contains(&index);
+            index += 1;
+            keep
+        });
+    }
+
     pub fn set_channel(&mut self, channel: u8) {
         for (_, event) in &mut self.events {
             if let Event::Midi(existing, _) = event {
@@ -619,8 +630,8 @@ impl Song {
             .iter()
             .flat_map(|track| &track.clips)
             .map(|clip| {
-                let end = super::tick_time(&clock, clip.start, u64::MAX)
-                    .saturating_add(clip.wave.length());
+                let end =
+                    super::tick_time(&clock, clip.start, u64::MAX).saturating_add(clip.length());
                 clock(end).saturating_add(1)
             })
             .fold(midi_end, Tick::max)
@@ -1085,12 +1096,13 @@ impl Song {
             audio_tracks.push(index);
             for clip in &track.clips {
                 let micros = super::tick_time(&clock, clip.start, u64::MAX);
-                duration = duration.max(micros.saturating_add(clip.wave.length()));
+                duration = duration.max(micros.saturating_add(clip.length()));
                 if !track.mute && (!solo || track.solo) {
                     clips.push(crate::wave::PlaybackClip {
                         track: index,
                         micros: i128::from(micros),
                         wave: clip.wave.clone(),
+                        edit: clip.edit.clone(),
                     });
                 }
             }

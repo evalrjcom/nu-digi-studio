@@ -360,16 +360,24 @@ impl Renderer {
                         let time =
                             frame as f64 / f64::from(self.rate) - clip.micros as f64 / 1_000_000.;
                         if time + n as f64 / f64::from(self.rate) <= 0.
-                            || time >= clip.wave.samples.len() as f64 / f64::from(clip.wave.rate)
+                            || time
+                                >= f64::from(clip.edit.last - clip.edit.first)
+                                    / f64::from(clip.wave.rate)
                         {
                             continue;
                         }
                         let start = time * f64::from(clip.wave.rate);
                         let step = f64::from(clip.wave.rate) / f64::from(self.rate);
                         for i in 0..n {
-                            let [l, r] = clip.wave.sample(start + i as f64 * step);
-                            a[i] += l;
-                            b[i] += r;
+                            let frame = start + i as f64 * step;
+                            if (0.0..f64::from(clip.edit.last - clip.edit.first)).contains(&frame) {
+                                let position = (frame + f64::from(clip.edit.first))
+                                    .min(f64::from(clip.edit.last - 1));
+                                let [l, r] = clip.wave.sample(position);
+                                let gain = clip.edit.level(frame);
+                                a[i] += l * gain;
+                                b[i] += r * gain;
+                            }
                         }
                     }
                     if effects != [0; 3] {
