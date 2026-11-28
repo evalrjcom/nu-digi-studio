@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod accompaniment;
 mod audio;
 mod bus;
 mod effects;
@@ -58,6 +59,12 @@ struct GridPoint {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    LinkAccompaniment,
+    ShapeAccompaniment(usize),
+    FollowAccompaniment,
+    PreviewAccompaniment,
+    ConvertAccompaniment,
+
     SelectNotes(GridPoint, GridPoint),
     ToggleNote(GridPoint),
     GroupVelocity,
@@ -466,6 +473,41 @@ impl Ui {
                 Action::ProgramDrums,
             ),
             ("Edit/Delete Note", None, Action::DeleteNote),
+            (
+                "Edit/Harmony/Accompaniment/Link Progression…",
+                None,
+                Action::LinkAccompaniment,
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Settings/Bass…",
+                None,
+                Action::ShapeAccompaniment(0),
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Settings/Pad…",
+                None,
+                Action::ShapeAccompaniment(1),
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Settings/Arpeggio…",
+                None,
+                Action::ShapeAccompaniment(2),
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Preview Together",
+                None,
+                Action::PreviewAccompaniment,
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Toggle Follow Chords",
+                None,
+                Action::FollowAccompaniment,
+            ),
+            (
+                "Edit/Harmony/Accompaniment/Convert to MIDI",
+                None,
+                Action::ConvertAccompaniment,
+            ),
             (
                 "Edit/Harmony/Generate Chords…",
                 None,
@@ -2797,6 +2839,120 @@ fn apply(
             });
         }
         Action::ToggleGhosts => model.ghost_notes = !model.ghost_notes,
+        Action::LinkAccompaniment => {
+            let notes = selected_notes(model);
+            let start = notes
+                .iter()
+                .map(|note| note.start)
+                .min()
+                .unwrap_or(model.playhead);
+            let end = notes
+                .iter()
+                .map(|note| note.end)
+                .max()
+                .unwrap_or_else(|| start.saturating_add(4 * Tick::from(model.song.ppq)));
+            let Some(input) = dialog::input_default(
+                "Progression range in ticks (start end)",
+                &format!("{start} {end}"),
+            ) else {
+                return Ok(true);
+            };
+            let bounds = input
+                .split_whitespace()
+                .map(str::parse::<Tick>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let [start, end] = bounds.as_slice() else {
+                return Err("Enter a start tick and end tick.".into());
+            };
+            let mut group = model
+                .song
+                .accompaniment
+                .clone()
+                .unwrap_or_else(|| accompaniment::Group::new(*start, *end));
+            group.start = *start;
+            group.end = *end;
+            group.enabled = true;
+            if !group.valid(model.song.ppq) {
+                return Err("Choose an increasing range of up to 256 quarter-note beats.".into());
+            }
+            audible_accompaniment(&group, &model.song)?;
+            model.checkpoint();
+            model.song.accompaniment = Some(group);
+            ui.status
+                .set_label("Bass, pad, and arpeggio linked. Use Preview Together to listen.");
+        }
+        Action::ShapeAccompaniment(index) => {
+            let Some(mut group) = model.song.accompaniment.clone() else {
+                return Err("Link a progression first.".into());
+            };
+            let settings = group.parts[index]
+                .bytes()
+                .map(|value| value.to_string())
+                .join(" ");
+            let prompt = format!("{}: low/high MIDI pitch, notes per beat (0 = sustained; 1, 2, 4, 8), swing (0–50%), gate (1–100%), velocity (1–127)", accompaniment::ROLES[index].0);
+            let Some(input) = dialog::input_default(&prompt, &settings) else {
+                return Ok(true);
+            };
+            let values = input
+                .split_whitespace()
+                .map(str::parse::<u8>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let Ok(settings) = values.try_into() else {
+                return Err("Enter six whole numbers.".into());
+            };
+            group.parts[index] =
+                accompaniment::Part::from_bytes(settings).ok_or("Invalid part settings.")?;
+            model.checkpoint();
+            model.song.accompaniment = Some(group);
+        }
+        Action::FollowAccompaniment => {
+            let enabled = !model
+                .song
+                .accompaniment
+                .as_ref()
+                .ok_or("Link a progression first.")?
+                .enabled;
+            model.checkpoint();
+            model.song.accompaniment.as_mut().unwrap().enabled = enabled;
+            ui.status.set_label(if enabled {
+                "Accompaniment follows chords."
+            } else {
+                "Linked accompaniment muted."
+            });
+        }
+        Action::PreviewAccompaniment => {
+            let group = model
+                .song
+                .accompaniment
+                .as_ref()
+                .ok_or("Link a progression first.")?;
+            audible_accompaniment(group, &model.song)?;
+            if !group.enabled {
+                return Err("Turn Follow Chords on to preview the linked parts.".into());
+            }
+            let start = group.start;
+            model.playback = None;
+            model.cue = start;
+            model.playhead = start;
+            model.jump_cue = None;
+            return apply(Action::Play, ui, model, background);
+        }
+        Action::ConvertAccompaniment => {
+            let group = model
+                .song
+                .accompaniment
+                .as_ref()
+                .ok_or("Link a progression first.")?;
+            let tracks = audible_accompaniment(group, &model.song)?;
+            model.checkpoint();
+            model.song.accompaniment = None;
+            model.track = model.song.tracks.len();
+            model.song.tracks.extend(tracks);
+            model.selected = None;
+            model.note_group.clear();
+            ui.status
+                .set_label("Accompaniment converted to editable MIDI tracks.");
+        }
         Action::GenerateHarmony(style) => {
             let track = &model.song.tracks[model.track];
             if track.is_audio() || track.channel == 9 {
@@ -3143,6 +3299,20 @@ fn apply(
         }
     }
     Ok(true)
+}
+
+fn audible_accompaniment(
+    group: &accompaniment::Group,
+    song: &Song,
+) -> song::Result<Vec<song::Track>> {
+    let tracks = group.tracks(song);
+    if tracks.is_empty() {
+        return Err("Accompaniment needs three unused melodic MIDI channels.".into());
+    }
+    if tracks.iter().all(|track| track.notes().is_empty()) {
+        return Err("No chord tones fit these settings in the selected range.".into());
+    }
+    Ok(tracks)
 }
 
 fn selected_notes(model: &Model) -> Vec<Note> {

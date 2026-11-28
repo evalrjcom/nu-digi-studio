@@ -71,6 +71,7 @@ pub struct Track {
 }
 #[derive(Clone)]
 pub struct Song {
+    pub accompaniment: Option<crate::accompaniment::Group>,
     pub transposed: i32,
     pub ppq: u16,
     pub tracks: Vec<Track>,
@@ -311,6 +312,12 @@ impl Track {
         });
     }
 
+    pub fn uses_channel(&self, channel: u8) -> bool {
+        self.events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::Midi(ch, _) if *ch == channel))
+    }
+
     pub fn set_channel(&mut self, channel: u8) {
         for (_, event) in &mut self.events {
             if let Event::Midi(existing, _) = event {
@@ -421,6 +428,7 @@ impl Track {
 impl Song {
     pub fn new() -> Self {
         let mut song = Self {
+            accompaniment: None,
             transposed: 0,
             ppq: 480,
             tracks: Vec::new(),
@@ -903,6 +911,7 @@ impl Song {
             track.inherited = Some((track.channel, settings));
         }
         Ok(Self {
+            accompaniment: None,
             transposed: 0,
             ppq: ppq.as_int(),
             tracks,
@@ -1006,6 +1015,12 @@ impl Song {
     }
 
     pub fn timeline(&self) -> Timeline {
+        if let Some(group) = self.accompaniment.as_ref().filter(|group| group.enabled) {
+            let mut rendered = self.clone();
+            rendered.accompaniment = None;
+            rendered.tracks.extend(group.tracks(self));
+            return rendered.timeline();
+        }
         let solo = self.tracks.iter().any(|track| track.solo);
         let mut events = Vec::new();
         let mut end = 0;

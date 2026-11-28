@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-const MAGIC: &[u8] = b"NDS\x02";
+const MAGIC: &[u8] = b"NDS\x03";
 
 pub fn is_project(path: &Path) -> bool {
     path.extension()
@@ -103,6 +103,16 @@ fn save_with_references(
             )?;
         }
     }
+    if let Some(group) = &song.accompaniment {
+        file.write_all(&[1, u8::from(group.enabled)])?;
+        file.write_all(&group.start.to_le_bytes())?;
+        file.write_all(&group.end.to_le_bytes())?;
+        for part in group.parts {
+            file.write_all(&part.bytes())?;
+        }
+    } else {
+        file.write_all(&[0])?;
+    }
     file.persist(path)?;
     Ok(())
 }
@@ -110,6 +120,8 @@ fn save_with_references(
 pub fn open(path: &Path) -> Result<Song> {
     let file = std::fs::read(path)?;
     let (version, mut input) = if let Some(input) = file.strip_prefix(MAGIC) {
+        (3, input)
+    } else if let Some(input) = file.strip_prefix(b"NDS\x02") {
         (2, input)
     } else if let Some(input) = file.strip_prefix(b"NDS\x01") {
         (1, input)
@@ -135,7 +147,7 @@ pub fn open(path: &Path) -> Result<Song> {
         for _ in 0..read_length(&mut input)? {
             let mut tick = [0; 8];
             input.read_exact(&mut tick)?;
-            let edit = if version == 2 {
+            let edit = if version >= 2 {
                 let mut edit = ClipEdit {
                     first: read_u32(&mut input)?,
                     last: read_u32(&mut input)?,
@@ -173,6 +185,32 @@ pub fn open(path: &Path) -> Result<Song> {
                 start: u64::from_le_bytes(tick),
                 wave: wave.clone(),
             });
+        }
+    }
+    if version == 3 {
+        let mut present = [0];
+        input.read_exact(&mut present)?;
+        match present[0] {
+            0 => {}
+            1 => {
+                let mut header = [0; 17];
+                input.read_exact(&mut header)?;
+                let start = u64::from_le_bytes(header[1..9].try_into()?);
+                let end = u64::from_le_bytes(header[9..].try_into()?);
+                let mut group = crate::accompaniment::Group::new(start, end);
+                group.enabled = header[0] != 0;
+                for part in &mut group.parts {
+                    let mut settings = [0; 6];
+                    input.read_exact(&mut settings)?;
+                    *part = crate::accompaniment::Part::from_bytes(settings)
+                        .ok_or("Invalid accompaniment settings.")?;
+                }
+                if !group.valid(song.ppq) {
+                    return Err("Invalid accompaniment range.".into());
+                }
+                song.accompaniment = Some(group);
+            }
+            _ => return Err("Invalid accompaniment flag.".into()),
         }
     }
     if !input.is_empty() {
@@ -220,6 +258,26 @@ fn read_blob<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_accompaniment_round_trips_without_baking_midi() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linked.nds");
+        let mut song = Song::new();
+        for pitch in [71, 75, 78] {
+            song.tracks[0].add_note(0, 480, pitch, 90);
+        }
+        let mut group = crate::accompaniment::Group::new(0, 480);
+        group.parts[1].gate = 65;
+        song.accompaniment = Some(group);
+        save(&song, &path).unwrap();
+        let reopened = open(&path).unwrap();
+        assert_eq!(reopened.tracks.len(), 1);
+        let linked = reopened.accompaniment.as_ref().unwrap();
+        assert_eq!(linked.parts[1].gate, 65);
+        assert_eq!(linked.tracks(&reopened)[1].notes().len(), 3);
+        assert_eq!(reopened.timeline().instrument_tracks.len(), 4);
+    }
 
     #[test]
     fn repeated_audio_survives_save_reopen_and_renders_after_seek() {

@@ -135,3 +135,9 @@ The chord ruler above each beat ruler shows detected chord changes at their musi
 - In the piano roll, Shift-drag over notes to select a range, or Ctrl-click to toggle individual notes. Drag a selected note to move the group. Delete and Quantize affect the selection, and **Edit → Piano Roll → Set Selection Velocity** sets a shared velocity.
 - Under **Edit → Patterns**, save the selected notes as a named pattern and insert copies at the playhead. Patterns are available for the current app session. Inserted notes are saved with the project. **Program Drum Steps** adds a 16-step kick, snare, and closed-hat pattern on a channel 10 track.
 - Under **Track → Audio**, edit a clip at the playhead to set sample-frame trim boundaries, fade lengths, and gain, or split the clip at the playhead. Use **Edit Clip Gain Automation** to enter source-frame and gain pairs. Gain interpolates between points during playback and export. The edits reference the original audio file. Newly saved projects use NDS format version 2; earlier projects can still be opened.
+
+### Linked accompaniment
+
+Select notes in the piano roll and choose **Edit → Harmony → Accompaniment → Link Progression**, or enter the range directly in ticks. The linked bass, pad, and arpeggio use the detected chords in that range. Use **Settings** to set each part's pitch limits, notes per beat, swing, gate, and velocity. **Preview Together** plays the arrangement from the linked range's start. **Toggle Follow Chords** enables or mutes linked generation. Enabled parts are regenerated from the current arrangement at playback and WAV export. **Convert to MIDI** turns the group into three editable tracks in one undoable step. Convert before MIDI export to include the parts in the MIDI file.
+
+The link and part settings are stored in NDS version 3. The editor supports one linked group per project and still reads versions 1 and 2.
