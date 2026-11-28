@@ -121,3 +121,10 @@ The boxes beside the clock show the recognized chord, MIDI key signature at the 
 Drag the bottom timeline scrollbar to browse beats in Track View and Piano Roll together. Use the right-side scrollbars or the mouse wheel over each pane to browse tracks or pitches independently. The Mixer has a separate horizontal scrollbar for channel strips. Starting playback or seeking on the beat ruler restores automatic playhead following after manual timeline scrolling.
 
 The chord ruler above each beat ruler shows detected chord changes at their musical positions. A chord held into the visible range is shown at the left edge. The box beside the clock continues to show the chord at the current playhead.
+
+
+### Harmony and portable projects
+
+- Use **Edit → Harmony** at the playhead to generate chord voicings, arpeggios, or bass notes over detected chords. Enter the length in quarter-note beats, octave, inversion, and velocity. Arpeggios use the piano-roll snap subdivision. Confirm the note count to insert editable MIDI notes as one undoable edit.
+- Use **Edit → Piano Roll → Toggle Ghost Notes** to display notes from other tracks as a guide.
+- **File → Save Project with Media** creates a portable copy with one copy of each source file in a companion folder. Move the project and folder together.

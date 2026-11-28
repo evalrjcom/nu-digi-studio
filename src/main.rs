@@ -58,11 +58,14 @@ struct GridPoint {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    GenerateHarmony(u8),
+    ToggleGhosts,
     New,
     Demo,
     Open,
     Save,
     SaveAs,
+    SaveWithMedia,
     Export,
     ExportMidi,
     ImportWave,
@@ -123,6 +126,7 @@ enum Action {
 }
 
 struct Model {
+    ghost_notes: bool,
     wave_snap: track_view::Snap,
     effects: Arc<effects::Levels>,
     song: Song,
@@ -173,6 +177,7 @@ impl Model {
     fn new() -> Self {
         let song = Song::new();
         Self {
+            ghost_notes: false,
             wave_snap: track_view::Snap::Beat,
             step: u64::from(song.ppq) / 4,
             effects: Arc::default(),
@@ -389,6 +394,7 @@ impl Ui {
             ("File/Open…", Some('o'), Action::Open),
             ("File/Save Project", Some('s'), Action::Save),
             ("File/Save Project As…", None, Action::SaveAs),
+            ("File/Save Project with Media…", None, Action::SaveWithMedia),
             ("File/Import WAV…", None, Action::ImportWave),
             ("File/Import ORC Audio Pool…", None, Action::ImportOrcPool),
             ("File/Export MIDI…", None, Action::ExportMidi),
@@ -418,6 +424,26 @@ impl Ui {
                 Action::CountSound(rhythm::Pattern::SideStick),
             ),
             ("Edit/Delete Note", None, Action::DeleteNote),
+            (
+                "Edit/Harmony/Generate Chords…",
+                None,
+                Action::GenerateHarmony(0),
+            ),
+            (
+                "Edit/Harmony/Generate Arpeggio…",
+                None,
+                Action::GenerateHarmony(1),
+            ),
+            (
+                "Edit/Harmony/Generate Bass…",
+                None,
+                Action::GenerateHarmony(2),
+            ),
+            (
+                "Edit/Piano Roll/Toggle Ghost Notes",
+                None,
+                Action::ToggleGhosts,
+            ),
             ("Edit/Quantize Selected Note", None, Action::SnapNote),
             (
                 "Track/Record into selected track",
@@ -967,7 +993,11 @@ impl Ui {
             model.notes.clone_from(&model.lanes[model.track]);
         } else {
             model.notes = track.notes();
-            model.lanes.clear();
+            model.lanes = if model.ghost_notes {
+                model.song.tracks.iter().map(song::Track::notes).collect()
+            } else {
+                Vec::new()
+            };
         }
         let width = self.win.w() - 32 - if model.mixer { 0 } else { SCROLL };
         let height = self.win.h() - 228 - SCROLL;
@@ -1306,6 +1336,17 @@ fn draw_grid(grid: &Frame, model: &Model) {
     draw::set_font(Font::Helvetica, 12);
     let first_tick = model.view_beat * u64::from(model.song.ppq);
     let shown_ticks = BEATS * u64::from(model.song.ppq);
+    let chord_tones = model
+        .chords
+        .iter()
+        .rfind(|&&(tick, _)| tick <= model.playhead)
+        .and_then(|&(_, chord)| chord)
+        .map_or(0u16, |chord| {
+            chord
+                .pitches(0, 0)
+                .into_iter()
+                .fold(0, |bits, key| bits | (1 << (key % 12)))
+        });
     for row in 0..ROWS {
         let key = model.high_key - row as u8;
         let black = matches!(key % 12, 1 | 3 | 6 | 8 | 10);
@@ -1335,7 +1376,7 @@ fn draw_grid(grid: &Frame, model: &Model) {
         );
         draw::set_draw_color(Color::from_rgb(53, 66, 85));
         draw::draw_line(x, bottom - 1, x + w, bottom - 1);
-        draw::set_draw_color(if key.is_multiple_of(12) {
+        draw::set_draw_color(if chord_tones & (1 << (key % 12)) != 0 {
             ACCENT
         } else {
             SUBTLE
@@ -1379,7 +1420,13 @@ fn draw_grid(grid: &Frame, model: &Model) {
             Align::Inside | Align::Left,
         );
     }
-    for note in &model.notes {
+    let ghosts = model
+        .lanes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| model.ghost_notes && *index != model.track)
+        .flat_map(|(_, notes)| notes.iter().map(|note| (note, true)));
+    for (note, ghost) in ghosts.chain(model.notes.iter().map(|note| (note, false))) {
         if note.key > model.high_key || model.high_key - note.key >= ROWS as u8 {
             continue;
         }
@@ -1397,7 +1444,9 @@ fn draw_grid(grid: &Frame, model: &Model) {
         let row = i32::from(model.high_key - note.key);
         let top = y + RULER + row * height / ROWS;
         let bottom = y + RULER + (row + 1) * height / ROWS;
-        let color = if model.selected.as_ref() == Some(note) {
+        let color = if ghost {
+            Color::from_rgb(91, 105, 127)
+        } else if model.selected.as_ref() == Some(note) {
             Color::from_rgb(255, 204, 111)
         } else {
             ACCENT
@@ -1856,6 +1905,24 @@ fn apply(
                 model.path = Some(path);
                 model.dirty = false;
                 ui.status.set_label("Studio project saved.");
+            }
+        }
+        Action::SaveWithMedia => {
+            if let Some(path) =
+                browse_save("Save Project with Media", "Studio project\t*.nds", "nds")
+            {
+                if model
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.canonicalize().ok())
+                    .zip(path.canonicalize().ok())
+                    .is_some_and(|(a, b)| a == b)
+                {
+                    return Err("Choose a new filename for the portable copy.".into());
+                }
+                project::save_with_media(&model.song, &path)?;
+                ui.status
+                    .set_label("Portable project copy saved. Keep its media folder alongside it.");
             }
         }
         Action::ExportMidi => {
@@ -2563,6 +2630,102 @@ fn apply(
             } else {
                 "Stopped"
             });
+        }
+        Action::ToggleGhosts => model.ghost_notes = !model.ghost_notes,
+        Action::GenerateHarmony(style) => {
+            let track = &model.song.tracks[model.track];
+            if track.is_audio() || track.channel == 9 {
+                return Err("Select a melodic MIDI track.".into());
+            }
+            let start = model.playhead;
+            let ppq = u64::from(model.song.ppq);
+            let Some(options) = dialog::input_default(
+                "Enter beats, octave (C4 = middle C), inversion, velocity",
+                if style == 2 { "4 2 0 90" } else { "4 4 0 90" },
+            ) else {
+                return Ok(true);
+            };
+            let values = options
+                .split_whitespace()
+                .map(str::parse::<u8>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let [beats @ 1..=64, octave @ 0..=8, inversion @ 0..=3, velocity @ 1..=127] =
+                values.as_slice()
+            else {
+                return Err(
+                    "Enter beats 1–64, octave 0–8, inversion 0–3, and velocity 1–127.".into(),
+                );
+            };
+            let stop = start.saturating_add(ppq * u64::from(*beats));
+            let mut tick = start;
+            let mut chord_step = 0;
+            let mut planned = Vec::new();
+            let existing = track.notes();
+            while tick < stop {
+                let index = model.chords.partition_point(|&(at, _)| at <= tick);
+                let boundary = model
+                    .chords
+                    .get(index)
+                    .map_or(stop, |&(at, _)| at.min(stop));
+                if let Some(chord) = index.checked_sub(1).and_then(|i| model.chords[i].1) {
+                    let keys = chord.pitches(
+                        *octave + 1,
+                        if style == 2 {
+                            0
+                        } else {
+                            usize::from(*inversion)
+                        },
+                    );
+                    if !keys.is_empty() {
+                        let end = if style == 1 {
+                            tick.saturating_add(model.step).min(boundary)
+                        } else {
+                            boundary
+                        };
+                        let notes = match style {
+                            0 => keys.as_slice(),
+                            1 => &keys[chord_step % keys.len()..][..1],
+                            _ => &keys[..1],
+                        };
+                        for &key in notes {
+                            if !existing.iter().any(|note| {
+                                note.channel == track.channel
+                                    && note.key == key
+                                    && note.start < end
+                                    && note.end > tick
+                            }) {
+                                planned.push((tick, end, key));
+                            }
+                        }
+                        chord_step = if end == boundary { 0 } else { chord_step + 1 };
+                        tick = end;
+                        continue;
+                    }
+                }
+                chord_step = 0;
+                tick = boundary;
+            }
+            if planned.is_empty() {
+                return Err("No detected chords with room for new notes in this range.".into());
+            }
+            if dialog::choice2_default(
+                &format!(
+                    "Insert {} editable MIDI notes on {}?",
+                    planned.len(),
+                    track.name()
+                ),
+                "Cancel",
+                "Insert",
+                "",
+            ) == Some(1)
+            {
+                model.checkpoint();
+                for (start, end, key) in planned {
+                    model.song.tracks[model.track].add_note(start, end, key, *velocity);
+                }
+                model.selected = None;
+                model.fit_pitch();
+            }
         }
         Action::Grid(point, delete) => {
             if model.song.tracks[model.track].is_audio() {

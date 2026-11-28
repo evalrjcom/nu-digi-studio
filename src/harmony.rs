@@ -39,6 +39,29 @@ pub fn transpose_key(accidentals: i8, minor: bool, semitones: i8) -> i8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord(u8, &'static str);
 impl Chord {
+    pub fn pitches(self, octave: u8, inversion: usize) -> Vec<u8> {
+        let shape = CHORDS.iter().find(|(_, name)| *name == self.1).unwrap().0;
+        let inversion = inversion.min(shape.len() - 1);
+        let root = 12 * u16::from(octave) + u16::from(self.0);
+        shape
+            .iter()
+            .cycle()
+            .skip(inversion)
+            .take(shape.len())
+            .enumerate()
+            .filter_map(|(index, &interval)| {
+                let key = root
+                    + u16::from(interval)
+                    + if index + inversion >= shape.len() {
+                        12
+                    } else {
+                        0
+                    };
+                (key <= 127).then_some(key as u8)
+            })
+            .collect()
+    }
+
     pub fn label(self, flats: bool) -> String {
         let names = if flats {
             [
@@ -53,23 +76,25 @@ impl Chord {
     }
 }
 
+const CHORDS: &[(&[u8], &str)] = &[
+    (&[0, 4, 7, 11], "maj7"),
+    (&[0, 4, 7, 10], "7"),
+    (&[0, 3, 7, 10], "m7"),
+    (&[0, 3, 6, 10], "m7b5"),
+    (&[0, 3, 6, 9], "dim7"),
+    (&[0, 4, 7], ""),
+    (&[0, 3, 7], "m"),
+    (&[0, 3, 6], "dim"),
+    (&[0, 4, 8], "aug"),
+    (&[0, 2, 7], "sus2"),
+    (&[0, 5, 7], "sus4"),
+];
+
 pub(super) fn detect(mask: u16, bass: u8) -> Option<Chord> {
     for distance in 0..12 {
         let root = (bass + distance) % 12;
         let shifted = ((mask >> root) | (mask << (12 - root))) & 0xfff;
-        for (intervals, name) in [
-            (&[0, 4, 7, 11][..], "maj7"),
-            (&[0, 4, 7, 10], "7"),
-            (&[0, 3, 7, 10], "m7"),
-            (&[0, 3, 6, 10], "m7b5"),
-            (&[0, 3, 6, 9], "dim7"),
-            (&[0, 4, 7], ""),
-            (&[0, 3, 7], "m"),
-            (&[0, 3, 6], "dim"),
-            (&[0, 4, 8], "aug"),
-            (&[0, 2, 7], "sus2"),
-            (&[0, 5, 7], "sus4"),
-        ] {
+        for &(intervals, name) in CHORDS {
             if intervals.iter().fold(0, |bits, &n| bits | (1 << n)) == shifted {
                 return Some(Chord(root, name));
             }
@@ -182,6 +207,12 @@ pub(super) fn draw_ruler(frame: &super::Frame, model: &super::Model, gutter: i32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generated_voicing_respects_inversions() {
+        assert_eq!(Chord(0, "").pitches(5, 1), [64, 67, 72]);
+        assert_eq!(Chord(9, "m7").pitches(4, 0), [57, 60, 64, 67]);
+    }
+
     #[test]
     fn detects_inverted_major_and_dominant_seventh() {
         assert_eq!(

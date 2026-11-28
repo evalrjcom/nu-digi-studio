@@ -17,6 +17,47 @@ pub fn is_project(path: &Path) -> bool {
 }
 
 pub fn save(song: &Song, path: &Path) -> Result<()> {
+    save_with_references(song, path, &HashMap::new())
+}
+
+pub fn save_with_media(song: &Song, path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let media = tempfile::Builder::new()
+        .prefix("studio-media-")
+        .tempdir_in(parent.canonicalize()?)?;
+    let mut references = HashMap::new();
+    for clip in song.tracks.iter().flat_map(|track| &track.clips) {
+        let index = references.len();
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            references.entry(clip.wave.path.clone())
+        {
+            let filename = clip
+                .wave
+                .path
+                .file_name()
+                .ok_or("Missing media filename.")?;
+            let mut name = std::ffi::OsString::from(format!("{index}-"));
+            name.push(filename);
+            let target = media.path().join(name);
+            std::fs::copy(&clip.wave.path, &target)?;
+            entry.insert(target);
+        }
+    }
+    save_with_references(song, path, &references)?;
+    if !references.is_empty() {
+        media.keep();
+    }
+    Ok(())
+}
+
+fn save_with_references(
+    song: &Song,
+    path: &Path,
+    references: &HashMap<std::path::PathBuf, std::path::PathBuf>,
+) -> Result<()> {
     if !is_project(path) {
         return Err("Use the .nds extension for studio projects.".into());
     }
@@ -35,7 +76,7 @@ pub fn save(song: &Song, path: &Path) -> Result<()> {
         file.write_all(&track.bus.effects())?;
         file.write_all(&u32::try_from(track.clips.len())?.to_le_bytes())?;
         for clip in &track.clips {
-            let path = &clip.wave.path;
+            let path = references.get(&clip.wave.path).unwrap_or(&clip.wave.path);
             let reference = path.strip_prefix(&root).unwrap_or(path);
             file.write_all(&clip.start.to_le_bytes())?;
             write_blob(
@@ -165,6 +206,16 @@ mod tests {
         ]);
         track.bus.set_pan(0);
         song.tracks.push(track);
+        let portable_dir = tempfile::tempdir().unwrap();
+        let portable_path = portable_dir.path().join("portable.nds");
+        save_with_media(&song, &portable_path).unwrap();
+        let portable = open(&portable_path).unwrap();
+        let copied = &portable.tracks[1].clips;
+        assert!(Arc::ptr_eq(&copied[0].wave, &copied[1].wave));
+        assert!(copied[0]
+            .wave
+            .path
+            .starts_with(portable_dir.path().canonicalize().unwrap()));
         let path = dir.path().join("project.nds");
         save(&song, &path).unwrap();
         let loaded = open(&path).unwrap();
