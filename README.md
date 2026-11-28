@@ -1,4 +1,4 @@
-# Nu-Digi-Studio
+# Nu-Digi-Studio 0.9.4
 
 Nu-Digi-Studio is a lightweight desktop MIDI and audio studio in Rust and FLTK. Arrange MIDI and WAV clips, audition instruments on a virtual piano, and export a stereo mix. You can also route the arrangement to an external MIDI device.
 
@@ -49,7 +49,11 @@ For longer songs, set **First beat** to move horizontally and **Top key** to cha
 
 **File → Open** accepts standard MIDI (`.mid`, `.midi`), RIFF MIDI (`.rmi`), and Voyetra Digital Orchestrator (`.orc`) with an embedded RIFF MIDI sequence. The importer uses MIDI program changes on each track's note channel, including setup on a separate track. Use a GM SoundFont for General MIDI sounds. Voyetra track patch metadata is restored as standard GM program changes when the track has no explicit startup program.
 
-When an ORC contains an embedded WAVE form, **File → Open** loads its MIDI and adds its audio pool to an audio track at project start. **File → Import ORC Audio Pool** is also available when adding audio to an existing project. Voyetra's original clip positions and proprietary mixer settings are not reconstructed. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
+When an ORC contains an embedded WAVE form, **File → Open** splits its audio pool into the individual recorded takes and places each take on its designated audio track (the empty tracks Digital Orchestrator marks as audio lanes, such as *Clean Gtr*, *Dirt Gtr*, and *Lead Gtr*), in order. Take boundaries come from the pool's waveform-overview chunk and are sample-exact. Extra takes get their own **ORC take N** tracks. Each lane's ORC volume and pan carry over to the track mixer.
+
+Digital Orchestrator does not store take start times in a form the importer can read, so each take's position is estimated by matching its harmony and note onsets against the MIDI parts. The status line reports how many takes were aligned confidently. Takes that cannot be aligned start with the music; drag them in Track View or double-click a clip to type an exact start tick. Clips are trimmed views of the shared pool, so no audio is copied.
+
+**File → Import ORC Audio Pool** adds the takes of an ORC to an existing project at the playhead, one track per take. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
 
 ## Sound Blaster and MIDI routing
 
@@ -104,6 +108,14 @@ In **Track Mixer**, drag the Reverb, Chorus, or Delay slider on an individual tr
 ## Recording and metronome
 
 Select a track and press **Ctrl+R** or choose **Track → Record into selected track** to overdub from the playhead. The red Record button starts a separate take from the beginning. Select a MIDI input for hardware capture, or leave the selector on **MIDI input…** to open and record the virtual piano. Press **Stop** to keep the take. **Escape** also stops a take from the virtual piano window.
+
+### Microphone and audio-interface recording
+
+Choose a capture source in the **Audio input…** selector beside the menu bar. Each device is listed once per stereo pair and once per channel, for example *Inputs 1–2* or *Input 3* on a multichannel interface. Press Record to capture a 32-bit float WAV take at the device's native rate. During the take the status line shows the input peak in dBFS and **CLIP** when the signal reaches full scale.
+
+With a MIDI input also selected, MIDI and audio record together. With only an audio input selected, the virtual piano stays closed. **Record into selected track** adds the clip to the selected audio track. Otherwise the take goes to a new **Audio take N** track. Count-in and metronome work as for MIDI. The count-in is trimmed from the clip without modifying the file, so it can be recovered by lowering the clip's first frame under **Track → Audio**.
+
+Takes are saved in a *‹project name› Audio* folder beside a saved project, or in *Nu-Digi-Studio Recordings* in your home folder before the first save. Existing files are never overwritten. Use **Playback → Audio input latency…** to shift new takes earlier by the interface's round-trip latency in milliseconds. The capture thread never waits on the disk. If the disk falls behind, the status line reports the number of dropped frames. A take stops growing at 32 million frames, which is about 11 minutes at 48 kHz.
 
 Toggle **Metronome** before or during playback or recording. Use the pattern selector to choose **Click**, **Rock**, **Four-on-floor**, **Hip-hop**, or **Shuffle**. The patterns follow the song tempo and repeat every four beats. On an empty project, enable Metronome and press Play to audition four bars, or enable Loop to keep them repeating. The click uses the selected playback output and stays out of MIDI saves and WAV exports. With the metronome enabled, recording provides up to one hour of click past the starting position.
 

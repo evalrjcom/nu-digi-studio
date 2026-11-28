@@ -387,6 +387,25 @@ impl Track {
             .max()
     }
 
+    /// A Voyetra sequencer-specific track setting (`FF 7F 04 03 00 key value`) at tick 0.
+    pub fn orc_setting(&self, key: u8) -> Option<u8> {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|(tick, event)| match event {
+                Event::Text(0x7f, bytes) if *tick == 0 => match bytes.as_slice() {
+                    [0x03, 0x00, k, value] if *k == key => Some(*value),
+                    _ => None,
+                },
+                _ => None,
+            })
+    }
+
+    /// Digital Orchestrator marks its digital-audio lanes with setting 0x14 = 1.
+    pub fn is_orc_audio_lane(&self) -> bool {
+        !self.has_midi() && self.orc_setting(0x14) == Some(1)
+    }
+
     pub fn has_midi(&self) -> bool {
         self.events
             .iter()
@@ -866,29 +885,11 @@ impl Song {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("orc"))
         {
-            match crate::wave::Wave::try_orc_pool(path) {
-                Ok(Some(wave)) => {
-                    // Reuse a single empty Voyetra audio lane when the file identifies one.
-                    let lanes: Vec<_> = song.tracks.iter().enumerate().filter(|(_, track)| {
-                        !track.has_midi() && track.events.iter().any(|(_, event)| {
-                            matches!(event, Event::Text(0x7f, data) if data.as_slice() == [3, 0, 0x14, 1])
-                        })
-                    }).map(|(index, _)| index).collect();
-                    let index = if let [index] = lanes.as_slice() {
-                        *index
-                    } else {
-                        song.add_track();
-                        let index = song.tracks.len() - 1;
-                        song.tracks[index].rename("ORC audio pool");
-                        index
-                    };
-                    song.tracks[index]
-                        .clips
-                        .push(crate::wave::Clip::new(0, wave));
-                    return Ok((
-                        song,
-                        "Opened MIDI and embedded WAV at project start.".into(),
-                    ));
+            match crate::wave::Wave::try_orc_pool_with_cache(path) {
+                Ok(Some((wave, cache))) => {
+                    // Split the pool into takes and put each on its Voyetra audio lane.
+                    let status = crate::orc::arrange(&mut song, wave, &cache);
+                    return Ok((song, status));
                 }
                 Ok(None) => {}
                 Err(error) => {

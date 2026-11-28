@@ -111,13 +111,24 @@ impl Wave {
         Self::decode(path, reader)
     }
 
-    // An ORC's WAVE form is a pool of source samples. Its original placements
-    // depend on Voyetra's sequencer events and are intentionally left to the user.
+    // An ORC's WAVE form is one pool holding every audio take back to back.
+    // `crate::orc` splits it into per-track takes using Voyetra's `voyl` peak cache.
     pub fn open_orc_pool(path: &Path) -> Result<Arc<Self>> {
         Self::try_orc_pool(path)?.ok_or_else(|| "This ORC has no embedded WAVE form.".into())
     }
 
     pub fn try_orc_pool(path: &Path) -> Result<Option<Arc<Self>>> {
+        Ok(Self::read_orc_pool(path, false)?.map(|(wave, _)| wave))
+    }
+
+    /// Reads the pool together with the raw `voyl` chunk (empty when absent).
+    pub fn try_orc_pool_with_cache(path: &Path) -> Result<Option<(Arc<Self>, Vec<u8>)>> {
+        Self::read_orc_pool(path, true)
+    }
+
+    fn read_orc_pool(path: &Path, want_cache: bool) -> Result<Option<(Arc<Self>, Vec<u8>)>> {
+        // Bound the private chunk so a corrupt size cannot force a huge allocation.
+        const MAX_CACHE: u32 = 64 * 1024 * 1024;
         let path = path.canonicalize()?;
         let mut file = BufReader::new(std::fs::File::open(&path)?);
         let limit = file.get_ref().metadata()?.len();
@@ -139,6 +150,7 @@ impl Wave {
                 let mut position = start + 12;
                 let end = start + length;
                 let mut format = None;
+                let mut cache = Vec::new();
                 while end.saturating_sub(position) >= 8 {
                     file.seek(SeekFrom::Start(position))?;
                     let mut chunk = [0; 8];
@@ -153,6 +165,10 @@ impl Wave {
                             let mut bytes = vec![0; size as usize];
                             file.read_exact(&mut bytes)?;
                             format = Some((chunk, bytes));
+                        }
+                        b"voyl" if want_cache && size <= MAX_CACHE => {
+                            cache = vec![0; size as usize];
+                            file.read_exact(&mut cache)?;
                         }
                         b"data" => {
                             let (fmt, bytes) =
@@ -169,7 +185,8 @@ impl Wave {
                             prefix.extend(chunk);
                             let input =
                                 std::io::Cursor::new(prefix).chain(file.take(u64::from(size)));
-                            return Self::decode(path, hound::WavReader::new(input)?).map(Some);
+                            let wave = Self::decode(path, hound::WavReader::new(input)?)?;
+                            return Ok(Some((wave, cache)));
                         }
                         _ => {}
                     }

@@ -118,6 +118,11 @@ impl Recording {
         })
     }
 
+    /// The instant all take timestamps are measured from.
+    pub fn origin(&self) -> Instant {
+        self.started
+    }
+
     pub fn elapsed(&self) -> u64 {
         self.started.elapsed().as_micros() as u64
     }
