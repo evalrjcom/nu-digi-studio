@@ -111,7 +111,8 @@ impl Timeline {
         if offset == 0 {
             return;
         }
-        let mut notes = std::collections::BTreeMap::new();
+        let mut notes: std::collections::BTreeMap<_, VecDeque<u8>> =
+            std::collections::BTreeMap::new();
         let mut events = Vec::new();
         for mut event in self
             .packets
@@ -120,15 +121,17 @@ impl Timeline {
             let [status, key, value] = event.bytes;
             let channel = usize::from(status & 15);
             match status & 0xf0 {
-                0x80 => {
-                    notes.remove(&(event.track, channel, key));
+                0x80 | 0x90 if status & 0xf0 == 0x80 || value == 0 => {
+                    if let Some(held) = notes.get_mut(&(event.track, channel, key)) {
+                        held.pop_front();
+                    }
                 }
                 0x90 => {
-                    if value > 0 {
-                        notes.insert((event.track, channel, key), value);
-                    } else {
-                        notes.remove(&(event.track, channel, key));
-                    }
+                    // Match the note editor's FIFO pairing for overlapping retriggers.
+                    notes
+                        .entry((event.track, channel, key))
+                        .or_default()
+                        .push_back(value);
                 }
                 _ => {
                     if status & 0xf0 == 0xb0 && matches!(key, 120 | 123) {
@@ -139,13 +142,15 @@ impl Timeline {
                 }
             }
         }
-        for ((track, channel, key), velocity) in notes {
-            events.push(Packet {
-                track,
-                micros: 0,
-                bytes: [0x90 | channel as u8, key, velocity],
-                len: 3,
-            });
+        for ((track, channel, key), held) in notes {
+            for velocity in held {
+                events.push(Packet {
+                    track,
+                    micros: 0,
+                    bytes: [0x90 | channel as u8, key, velocity],
+                    len: 3,
+                });
+            }
         }
         for event in &mut self.packets {
             event.micros -= offset;
@@ -178,6 +183,11 @@ fn setting_value(message: MidiMessage, cc: Option<u8>) -> Option<u8> {
 impl Track {
     pub fn is_audio(&self) -> bool {
         !self.clips.is_empty()
+    }
+
+    pub fn set_end(&mut self, tick: Tick) {
+        // A conductor track can carry the planned duration past the last sounding note.
+        self.end = self.end.max(tick);
     }
 
     pub fn name(&self) -> String {
@@ -309,6 +319,19 @@ impl Track {
             let keep = !events.contains(&index);
             index += 1;
             keep
+        });
+    }
+
+    pub fn clear_end(&mut self) {
+        self.end = 0;
+    }
+
+    pub fn clear_midi(&mut self) {
+        self.events.retain(|(_, event)| {
+            !matches!(
+                event,
+                Event::Midi(..) | Event::SysEx(..) | Event::Escape(..)
+            )
         });
     }
 
@@ -836,6 +859,49 @@ impl Song {
         Ok((song, riff))
     }
 
+    pub fn open_arrangement(path: &Path) -> Result<(Self, String)> {
+        let (mut song, riff) = Self::import(path)?;
+        if riff
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("orc"))
+        {
+            match crate::wave::Wave::try_orc_pool(path) {
+                Ok(Some(wave)) => {
+                    // Reuse a single empty Voyetra audio lane when the file identifies one.
+                    let lanes: Vec<_> = song.tracks.iter().enumerate().filter(|(_, track)| {
+                        !track.has_midi() && track.events.iter().any(|(_, event)| {
+                            matches!(event, Event::Text(0x7f, data) if data.as_slice() == [3, 0, 0x14, 1])
+                        })
+                    }).map(|(index, _)| index).collect();
+                    let index = if let [index] = lanes.as_slice() {
+                        *index
+                    } else {
+                        song.add_track();
+                        let index = song.tracks.len() - 1;
+                        song.tracks[index].rename("ORC audio pool");
+                        index
+                    };
+                    song.tracks[index]
+                        .clips
+                        .push(crate::wave::Clip::new(0, wave));
+                    return Ok((
+                        song,
+                        "Opened MIDI and embedded WAV at project start.".into(),
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Ok((
+                        song,
+                        format!("Opened MIDI. Embedded WAV could not be decoded: {error}"),
+                    ))
+                }
+            }
+        }
+        Ok((song, "MIDI opened.".into()))
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let smf = Smf::parse(bytes)?;
         if smf.header.format == Format::Sequential {
@@ -922,6 +988,26 @@ impl Song {
             ppq: ppq.as_int(),
             tracks,
         })
+    }
+
+    pub fn vst_track_midi(&self, index: usize) -> Result<(Vec<u8>, u64)> {
+        let track = self.tracks.get(index).ok_or("Select a MIDI track first.")?;
+        if track.is_audio() || track.notes().is_empty() {
+            return Err("Select a MIDI track with notes to bounce.".into());
+        }
+        let mut song = self.clone();
+        song.accompaniment = None;
+        for (i, track) in song.tracks.iter_mut().enumerate() {
+            track.mute = false;
+            track.solo = false;
+            if i != index {
+                // Keep tempo events from every track, but send MIDI only from the selected one.
+                track.clear_midi();
+                track.clear_end();
+                track.clips.clear();
+            }
+        }
+        Ok((song.encode()?, song.timeline().duration))
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -1024,8 +1110,16 @@ impl Song {
         if let Some(group) = self.accompaniment.as_ref().filter(|group| group.enabled) {
             let mut rendered = self.clone();
             rendered.accompaniment = None;
-            rendered.tracks.extend(group.tracks(self));
-            return rendered.timeline();
+            let generated = group.tracks(self);
+            let first = rendered.tracks.len();
+            rendered.tracks.extend(generated);
+            let mut timeline = rendered.timeline();
+            // Reserve the same stem IDs across chord changes and temporary silence.
+            timeline.instrument_tracks.retain(|&index| index < first);
+            timeline
+                .instrument_tracks
+                .extend(first..rendered.tracks.len());
+            return timeline;
         }
         let solo = self.tracks.iter().any(|track| track.solo);
         let mut events = Vec::new();
@@ -1404,6 +1498,37 @@ mod tests {
         assert_eq!(song.tracks[0].setting(None), 56);
         song.tracks[0].set_setting(None, 57);
         assert_eq!(song.tracks[0].setting(None), 57);
+    }
+
+    #[test]
+    fn vst_track_bounce_retains_tempo_and_only_selected_notes() {
+        let mut song = Song::new();
+        song.set_tempo(60.0);
+        song.tracks[0].add_note(0, 480, 60, 90);
+        song.add_track();
+        song.tracks[1].mute = true;
+        song.tracks[1].add_note(480, 960, 72, 80);
+        let (bytes, length) = song.vst_track_midi(1).unwrap();
+        let rendered = Song::decode(&bytes).unwrap();
+        assert!(rendered.tracks[0].notes().is_empty());
+        assert_eq!(rendered.tracks[1].notes()[0].start, 480);
+        assert_eq!(rendered.tracks[1].notes()[0].key, 72);
+        assert_eq!(length, 2_000_000);
+        assert_eq!(rendered.timeline().duration, length);
+    }
+
+    #[test]
+    fn seeking_keeps_a_retrigger_after_the_first_note_ends() {
+        let mut song = Song::new();
+        let track = &mut song.tracks[0];
+        track.add_note(0, 240, 60, 70);
+        track.add_note(120, 480, 60, 100);
+        let mut timeline = song.timeline();
+        timeline.seek(300_000);
+        assert!(timeline
+            .packets
+            .iter()
+            .any(|packet| packet.micros == 0 && packet.bytes == [0x90, 60, 100]));
     }
 
     #[test]

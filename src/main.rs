@@ -14,6 +14,7 @@ mod rhythm;
 mod song;
 mod song_builder;
 mod track_view;
+mod vst;
 mod wave;
 
 use fltk::{
@@ -46,8 +47,6 @@ const SCROLL: i32 = 16;
 const ROWS: i32 = 24;
 const BEATS: u64 = 16;
 const BG: Color = Color::from_rgb(20, 25, 36);
-const RIFF_IMPORT_STATUS: &str =
-    "Imported MIDI. Use File → Import ORC Audio Pool to recover embedded samples.";
 const PANEL: Color = Color::from_rgb(27, 34, 49);
 const TEXT: Color = Color::from_rgb(224, 232, 243);
 const SUBTLE: Color = Color::from_rgb(156, 174, 198);
@@ -60,6 +59,10 @@ struct GridPoint {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    ExportStems,
+    ExportVstEffect,
+    ExportVstInstrument,
+    BounceVstTrack,
     NewFromProgression,
     LinkAccompaniment,
     ShapeAccompaniment(usize),
@@ -83,7 +86,6 @@ enum Action {
     SaveAs,
     SaveWithMedia,
     Export,
-    ExportStems,
     ExportMidi,
     ImportWave,
     ImportOrcPool,
@@ -178,6 +180,7 @@ struct Model {
     count_sound: rhythm::Pattern,
     click: Option<rhythm::Pattern>,
     export_in_progress: bool,
+    vst_bounce_in_progress: bool,
     inputs: Vec<recording::InputPort>,
     view_beat: Tick,
     track_scroll: usize,
@@ -243,6 +246,7 @@ impl Model {
             count_sound: rhythm::Pattern::Click,
             click: None,
             export_in_progress: false,
+            vst_bounce_in_progress: false,
             inputs: Vec::new(),
             view_beat: 0,
             track_scroll: 0,
@@ -301,14 +305,14 @@ impl Model {
         self.high_key = 83;
         self.fit_pitch();
     }
-    fn open(&mut self, path: PathBuf) -> song::Result<bool> {
-        let (song, riff) = if project::is_project(&path) {
-            (project::open(&path)?, false)
+    fn open(&mut self, path: PathBuf) -> song::Result<String> {
+        let (song, status) = if project::is_project(&path) {
+            (project::open(&path)?, "Studio project opened.".into())
         } else {
-            Song::import(&path)?
+            Song::open_arrangement(&path)?
         };
         self.replace(song, Some(path), false);
-        Ok(riff)
+        Ok(status)
     }
     fn fit_pitch(&mut self) {
         let notes = self.song.tracks[self.track].notes();
@@ -435,8 +439,18 @@ impl Ui {
             ("File/Import WAV…", None, Action::ImportWave),
             ("File/Import ORC Audio Pool…", None, Action::ImportOrcPool),
             ("File/Export MIDI…", None, Action::ExportMidi),
+            (
+                "File/Export through VST/Effect…",
+                None,
+                Action::ExportVstEffect,
+            ),
+            (
+                "File/Export through VST/Instrument…",
+                None,
+                Action::ExportVstInstrument,
+            ),
             ("File/Export WAV…", None, Action::Export),
-            ("File/Export track stems…", None, Action::ExportStems),
+            ("File/Export WAV Stems…", None, Action::ExportStems),
             ("File/Open Demo", None, Action::Demo),
             ("File/Quit", Some('q'), Action::Quit),
             ("Edit/Undo", Some('z'), Action::Undo),
@@ -573,6 +587,11 @@ impl Ui {
                 "Track/Audio/Split Clip at Playhead",
                 None,
                 Action::SplitWave,
+            ),
+            (
+                "Track/Bounce MIDI through VST Instrument…",
+                None,
+                Action::BounceVstTrack,
             ),
             ("Track/Add Track", None, Action::AddTrack),
             ("Track/Remove Track", None, Action::RemoveTrack),
@@ -1736,12 +1755,33 @@ fn halt_playback(model: &mut Model) {
     }
 }
 
+enum Background {
+    Export(String),
+    VstBounce {
+        source: usize,
+        result: Result<Arc<wave::Wave>, String>,
+    },
+}
+
 fn apply(
     action: Action,
     ui: &mut Ui,
     model: &mut Model,
-    background: &std::sync::mpsc::Sender<String>,
+    background: &std::sync::mpsc::Sender<Background>,
 ) -> song::Result<bool> {
+    if model.vst_bounce_in_progress
+        && !matches!(
+            action,
+            Action::Stop
+                | Action::ScrollTime(..)
+                | Action::ScrollTracks(..)
+                | Action::ScrollPitch(..)
+                | Action::ScrollMixer(..)
+                | Action::ResizeScrollbars
+        )
+    {
+        return Err("Wait for the VST track bounce to finish before editing the project.".into());
+    }
     if model.recording.is_some()
         && !matches!(
             action,
@@ -2004,15 +2044,7 @@ fn apply(
                             "Open Project or MIDI",
                             "Projects and MIDI\t*.{nds,mid,midi,rmi,orc}",
                         ) {
-                            let studio = project::is_project(&path);
-                            let riff = model.open(path)?;
-                            ui.status.set_label(if studio {
-                                "Studio project opened."
-                            } else if riff {
-                                RIFF_IMPORT_STATUS
-                            } else {
-                                "MIDI opened."
-                            });
+                            ui.status.set_label(&model.open(path)?);
                         }
                     }
                 }
@@ -2282,6 +2314,16 @@ fn apply(
             }
         }
         Action::DeleteWave(track, clip) => {
+            // A queued click may refer to a clip removed by an earlier edit.
+            if model
+                .song
+                .tracks
+                .get(track)
+                .and_then(|track| track.clips.get(clip))
+                .is_none()
+            {
+                return Ok(true);
+            }
             model.checkpoint();
             if model.song.tracks[track].clips.len() == 1 {
                 model.song.remove_track(track);
@@ -2294,45 +2336,116 @@ fn apply(
             if model.export_in_progress {
                 return Err("A WAV export is already running.".into());
             }
-            if let Some(directory) = choose(
+            let Some(folder) = choose(
                 dialog::NativeFileChooserType::BrowseDir,
-                "Choose a folder for WAV stems",
+                "Choose Stem Export Folder",
                 "",
-            ) {
-                let font = model.font.clone();
-                let mut timeline = model.song.timeline();
-                timeline.buses = timeline
-                    .buses
-                    .iter()
-                    .map(|bus| Arc::new(bus.snapshot()))
-                    .collect();
-                let names: Vec<_> = model.song.tracks.iter().map(song::Track::name).collect();
-                let background = background.clone();
-                std::thread::Builder::new()
-                    .name("stem-export".into())
-                    .spawn(move || {
-                        let status = match audio::export_stems(
-                            &directory,
-                            font.as_ref(),
-                            timeline,
-                            &names,
-                        ) {
-                            Ok((folder, count)) => {
-                                format!("Exported {count} stems to {}", folder.display())
-                            }
-                            Err(error) => format!("Could not export stems: {error}"),
-                        };
-                        let _ = background.send(status);
-                        app::awake();
-                    })?;
-                model.export_in_progress = true;
-                ui.status.set_label("Rendering track stems…");
-            }
+            ) else {
+                return Ok(true);
+            };
+            let font = model.font.clone();
+            let mut timeline = model.song.timeline();
+            timeline.buses = timeline
+                .buses
+                .iter()
+                .map(|bus| Arc::new(bus.snapshot()))
+                .collect();
+            let names = model
+                .song
+                .tracks
+                .iter()
+                .map(song::Track::name)
+                .chain(
+                    accompaniment::ROLES
+                        .iter()
+                        .map(|(name, _)| format!("Accompaniment {name}")),
+                )
+                .collect::<Vec<_>>();
+            let background = background.clone();
+            std::thread::Builder::new()
+                .name("stem-export".into())
+                .spawn(move || {
+                    let status = match audio::export_stems(&folder, font.as_ref(), timeline, &names)
+                    {
+                        Ok((path, count)) => {
+                            format!("Exported {count} stems to {}", path.display())
+                        }
+                        Err(error) => format!("Could not export stems: {error}"),
+                    };
+                    let _ = background.send(Background::Export(status));
+                    app::awake();
+                })?;
+            model.export_in_progress = true;
+            ui.status.set_label("Rendering WAV stems…");
         }
-        Action::Export => {
+        Action::BounceVstTrack => {
             if model.export_in_progress {
                 return Err("A WAV export is already running.".into());
             }
+            let source = model.track;
+            let (midi, duration) = model.song.vst_track_midi(source)?;
+            let Some(plugin) =
+                dialog::input_default("Installed VST instrument file or bundle path", "")
+            else {
+                return Ok(true);
+            };
+            let plugin = PathBuf::from(plugin.trim().trim_matches('"'));
+            vst::validate_plugin(&plugin)?;
+            let Some(path) = browse_save("Save VST Track Bounce", "Wave audio\t*.wav", "wav")
+            else {
+                return Ok(true);
+            };
+            if path.canonicalize().ok().is_some_and(|target| {
+                model
+                    .song
+                    .tracks
+                    .iter()
+                    .flat_map(|track| &track.clips)
+                    .any(|clip| clip.wave.path == target)
+            }) {
+                return Err(
+                    "Choose a different filename to preserve the project's source audio.".into(),
+                );
+            }
+            let background = background.clone();
+            std::thread::Builder::new()
+                .name("vst-track-bounce".into())
+                .spawn(move || {
+                    let render = || -> song::Result<Arc<wave::Wave>> {
+                        let temp = tempfile::tempdir()?;
+                        let input = temp.path().join("track.mid");
+                        std::fs::write(&input, midi)?;
+                        vst::render(&plugin, vst::Input::Instrument(&input, duration), &path)?;
+                        wave::Wave::open(&path)
+                    };
+                    let _ = background.send(Background::VstBounce {
+                        source,
+                        result: render().map_err(|error| error.to_string()),
+                    });
+                    app::awake();
+                })?;
+            model.playback = None;
+            model.export_in_progress = true;
+            model.vst_bounce_in_progress = true;
+            ui.status
+                .set_label("Rendering selected MIDI track through VST…");
+        }
+        Action::Export | Action::ExportVstEffect | Action::ExportVstInstrument => {
+            if model.export_in_progress {
+                return Err("A WAV export is already running.".into());
+            }
+            let plugin = if matches!(action, Action::Export) {
+                None
+            } else {
+                let Some(path) = dialog::input_default("Installed VST file or bundle path", "")
+                else {
+                    return Ok(true);
+                };
+                let path = PathBuf::from(path.trim().trim_matches('"'));
+                vst::validate_plugin(&path)?;
+                Some(path)
+            };
+            let instrument = matches!(action, Action::ExportVstInstrument);
             let font = model.font.clone();
             if let Some(path) = browse_save("Export WAV", "Wave audio\t*.wav", "wav") {
                 if !path
@@ -2351,6 +2464,36 @@ fn apply(
                 }) {
                     return Err("Choose a different filename to preserve the source audio.".into());
                 }
+                let midi = if instrument {
+                    let mut song = model.song.clone();
+                    if let Some(group) = song.accompaniment.take().filter(|group| group.enabled) {
+                        song.tracks.extend(group.tracks(&song));
+                    }
+                    let solo = song.tracks.iter().any(|track| track.solo);
+                    let keep = |track: &song::Track| {
+                        !track.mute && (!solo || track.solo) && !track.is_audio()
+                    };
+                    if !song
+                        .tracks
+                        .iter()
+                        .filter(|track| keep(track))
+                        .any(|track| !track.notes().is_empty())
+                    {
+                        return Err(
+                            "Add MIDI notes to an audible track before exporting a VST instrument."
+                                .into(),
+                        );
+                    }
+                    // Keep conductor metadata while silencing muted MIDI and audio tracks.
+                    for track in song.tracks.iter_mut().filter(|track| !keep(track)) {
+                        track.clear_midi();
+                        track.clips.clear();
+                        track.clear_end();
+                    }
+                    Some((song.encode()?, song.timeline().duration))
+                } else {
+                    None
+                };
                 let levels = Arc::new(model.effects.snapshot());
                 let mut timeline = model.song.timeline();
                 timeline.buses = timeline
@@ -2362,12 +2505,30 @@ fn apply(
                 std::thread::Builder::new()
                     .name("wav-export".into())
                     .spawn(move || {
-                        let status = match audio::export_wav(&path, font.as_ref(), timeline, levels)
-                        {
+                        let render = || -> song::Result<()> {
+                            let Some(plugin) = plugin.as_deref() else {
+                                return audio::export_wav(&path, font.as_ref(), timeline, levels);
+                            };
+                            let temp = tempfile::tempdir()?;
+                            if let Some((midi, duration)) = midi {
+                                let source = temp.path().join("source.mid");
+                                std::fs::write(&source, midi)?;
+                                vst::render(
+                                    plugin,
+                                    vst::Input::Instrument(&source, duration),
+                                    &path,
+                                )
+                            } else {
+                                let source = temp.path().join("source.wav");
+                                audio::export_wav(&source, font.as_ref(), timeline, levels)?;
+                                vst::render(plugin, vst::Input::Effect(&source), &path)
+                            }
+                        };
+                        let status = match render() {
                             Ok(()) => format!("Exported {}", path.display()),
                             Err(error) => format!("Could not export WAV: {error}"),
                         };
-                        let _ = background.send(status);
+                        let _ = background.send(Background::Export(status));
                         app::awake();
                     })?;
                 model.export_in_progress = true;
@@ -2482,7 +2643,18 @@ fn apply(
                 _ => Vec::new(),
             };
             if col != 1 {
-                live_edit(model, messages, matches!(col, 2 | 7 | 8));
+                if col == 2
+                    && model
+                        .song
+                        .accompaniment
+                        .as_ref()
+                        .is_some_and(|group| group.enabled)
+                {
+                    // The selected MIDI channel can change the generated stem layout.
+                    halt_playback(model);
+                } else {
+                    live_edit(model, messages, matches!(col, 2 | 7 | 8));
+                }
             }
             model.fit_pitch();
         }
@@ -3572,8 +3744,7 @@ fn main() {
         let mut model = model.borrow_mut();
         if let Some(path) = arguments.first().map(PathBuf::from) {
             match model.open(path) {
-                Ok(true) => ui.status.set_label(RIFF_IMPORT_STATUS),
-                Ok(false) => {}
+                Ok(status) => ui.status.set_label(&status),
                 Err(error) => ui.status.set_label(&format!("Couldn't open MIDI: {error}")),
             }
         }
@@ -3615,7 +3786,38 @@ fn main() {
         let mut model = model.borrow_mut();
         while let Ok(message) = messages.try_recv() {
             model.export_in_progress = false;
-            ui.status.set_label(&message);
+            match message {
+                Background::Export(status) => ui.status.set_label(&status),
+                Background::VstBounce { source, result } => {
+                    model.vst_bounce_in_progress = false;
+                    match result {
+                        Ok(wave) => {
+                            model.checkpoint();
+                            let name = model.song.tracks[source].name();
+                            let solo = model.song.tracks[source].solo;
+                            model.song.tracks[source].mute = true;
+                            model.song.tracks[source].solo = false;
+                            model.song.add_track();
+                            let index = model.song.tracks.len() - 1;
+                            let target = &mut model.song.tracks[index];
+                            target.rename(&format!("{name} · VST bounce"));
+                            target.solo = solo;
+                            target.clips.push(wave::Clip::new(0, wave));
+                            model.track = index;
+                            model.selected = None;
+                            model.note_group.clear();
+                            model.track_view = true;
+                            model.mixer = false;
+                            model.track_scroll = index;
+                            ui.sync(&mut model);
+                            ui.status.set_label(
+                                "VST audio added. The original MIDI track is muted and editable.",
+                            );
+                        }
+                        Err(error) => ui.status.set_label(&format!("VST bounce failed: {error}")),
+                    }
+                }
+            }
         }
         let refresh_meters =
             model.mixer && model.playback.as_ref().is_some_and(|p| p.is_software());
@@ -3696,19 +3898,63 @@ fn default_soundfont() -> Option<PathBuf> {
 fn run_command(arguments: &[OsString]) -> song::Result<()> {
     match arguments {
         [command] if command == "--help" => {
-            println!("nu-digi-studio [INPUT.mid]\nnu-digi-studio --demo-midi OUTPUT.mid\nnu-digi-studio --render INPUT.mid FONT.sf2 OUTPUT.wav");
+            println!("nu-digi-studio [INPUT.mid]\nnu-digi-studio --demo-midi OUTPUT.mid\nnu-digi-studio --render INPUT.mid|INPUT.nds FONT.sf2|- OUTPUT.wav\nnu-digi-studio --vst-effect INPUT.wav PLUGIN OUTPUT.wav\nnu-digi-studio --vst-instrument INPUT.mid PLUGIN OUTPUT.wav");
             Ok(())
         }
         [command, output] if command == "--demo-midi" => Song::demo().save(Path::new(output)),
-        [command, input, font, output] if command == "--render" => {
-            let song = Song::open(Path::new(input))?;
-            let font = audio::load_font(Path::new(font))?;
-            audio::export_wav(
+        [command, source, plugin, output] if command == "--vst-effect" => vst::render(
+            Path::new(plugin),
+            vst::Input::Effect(Path::new(source)),
+            Path::new(output),
+        ),
+        [command, source, plugin, output] if command == "--vst-instrument" => {
+            let source = Path::new(source);
+            if !source.extension().is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("mid") || extension.eq_ignore_ascii_case("midi")
+            }) {
+                return Err("Choose a standard .mid or .midi input for a VST instrument.".into());
+            }
+            let song = Song::open(source)?;
+            if !song.tracks.iter().any(|track| !track.notes().is_empty()) {
+                return Err("The MIDI file has no notes to render.".into());
+            }
+            vst::render(
+                Path::new(plugin),
+                vst::Input::Instrument(source, song.timeline().duration),
                 Path::new(output),
-                Some(&font),
-                song.timeline(),
-                Arc::default(),
             )
+        }
+        [command, input, font, output] if command == "--render" => {
+            let input = Path::new(input);
+            let output = Path::new(output);
+            let song = if project::is_project(input) {
+                project::open(input)?
+            } else {
+                Song::open(input)?
+            };
+            if !output
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+            {
+                return Err("Use the .wav extension for audio export.".into());
+            }
+            if let Ok(target) = output.canonicalize() {
+                // Check all references, including clips on muted tracks.
+                let source_audio = song
+                    .tracks
+                    .iter()
+                    .flat_map(|track| &track.clips)
+                    .any(|clip| clip.wave.path == target);
+                if source_audio || input.canonicalize()? == target {
+                    return Err("Choose an output path different from the source files.".into());
+                }
+            }
+            let font = (font != "-")
+                .then(|| audio::load_font(Path::new(font)))
+                .transpose()?;
+            // Match GUI export, including the saved track mixer settings.
+            let timeline = song.timeline();
+            audio::export_wav(output, font.as_ref(), timeline, Arc::default())
         }
         _ => Err("Invalid command. Run with --help for usage.".into()),
     }

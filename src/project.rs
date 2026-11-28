@@ -351,6 +351,18 @@ mod tests {
         assert_eq!(clip.edit.level(200.0), 0.5);
         let path = dir.path().join("project.nds");
         save(&song, &path).unwrap();
+        let output = dir.path().join("cli-mix.wav");
+        let render = |target: &Path| {
+            crate::run_command(&[
+                "--render".into(),
+                path.as_os_str().into(),
+                "-".into(),
+                target.as_os_str().into(),
+            ])
+        };
+        render(&output).unwrap();
+        assert_eq!(hound::WavReader::open(&output).unwrap().duration(), 26_460);
+        assert!(render(&dir.path().join("source.wav")).is_err());
         let loaded = open(&path).unwrap();
         let clips = &loaded.tracks[1].clips;
         assert_eq!(loaded.tracks[1].name(), "Audio");

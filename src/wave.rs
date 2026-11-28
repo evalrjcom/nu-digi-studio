@@ -1,5 +1,5 @@
 use crate::song::{Result, Tick};
-use std::io::{BufReader, Cursor};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -114,22 +114,74 @@ impl Wave {
     // An ORC's WAVE form is a pool of source samples. Its original placements
     // depend on Voyetra's sequencer events and are intentionally left to the user.
     pub fn open_orc_pool(path: &Path) -> Result<Arc<Self>> {
+        Self::try_orc_pool(path)?.ok_or_else(|| "This ORC has no embedded WAVE form.".into())
+    }
+
+    pub fn try_orc_pool(path: &Path) -> Result<Option<Arc<Self>>> {
         let path = path.canonicalize()?;
-        let data = std::fs::read(&path)?;
-        let mut chunks = data.as_slice();
-        while let Some(header) = chunks.get(..12).filter(|h| &h[..4] == b"RIFF") {
-            let length = (u32::from_le_bytes(header[4..8].try_into()?) as usize)
-                .checked_add(8)
-                .ok_or("Invalid RIFF size.")?;
-            let form = chunks.get(..length).ok_or("Truncated RIFF form.")?;
-            if &header[8..12] == b"WAVE" {
-                return Self::decode(path, hound::WavReader::new(Cursor::new(form))?);
+        let mut file = BufReader::new(std::fs::File::open(&path)?);
+        let limit = file.get_ref().metadata()?.len();
+        let mut start = 0;
+        while limit.saturating_sub(start) >= 12 {
+            file.seek(SeekFrom::Start(start))?;
+            let mut header = [0; 12];
+            file.read_exact(&mut header)?;
+            if &header[..4] != b"RIFF" {
+                break;
             }
-            chunks = chunks
-                .get(length + length % 2..)
-                .ok_or("Missing embedded WAVE form.")?;
+            let body = u64::from(u32::from_le_bytes(header[4..8].try_into()?));
+            let length = body + 8;
+            if body < 4 || length > limit - start {
+                return Err("Truncated or invalid RIFF form.".into());
+            }
+            if &header[8..12] == b"WAVE" {
+                // Skip Voyetra's private chunks using RIFF word alignment.
+                let mut position = start + 12;
+                let end = start + length;
+                let mut format = None;
+                while end.saturating_sub(position) >= 8 {
+                    file.seek(SeekFrom::Start(position))?;
+                    let mut chunk = [0; 8];
+                    file.read_exact(&mut chunk)?;
+                    let size = u32::from_le_bytes(chunk[4..].try_into()?);
+                    let next = position + 8 + u64::from(size);
+                    if next > end {
+                        return Err("Truncated embedded WAVE chunk.".into());
+                    }
+                    match &chunk[..4] {
+                        b"fmt " if (16..=64).contains(&size) => {
+                            let mut bytes = vec![0; size as usize];
+                            file.read_exact(&mut bytes)?;
+                            format = Some((chunk, bytes));
+                        }
+                        b"data" => {
+                            let (fmt, bytes) =
+                                format.ok_or("Missing or unsupported embedded WAV format.")?;
+                            let riff_size = 20_u32
+                                .checked_add(bytes.len() as u32)
+                                .and_then(|size_of_headers| size_of_headers.checked_add(size))
+                                .ok_or("Embedded WAV is too large.")?;
+                            let mut prefix = Vec::from(*b"RIFF");
+                            prefix.extend(riff_size.to_le_bytes());
+                            prefix.extend(b"WAVE");
+                            prefix.extend(fmt);
+                            prefix.extend(bytes);
+                            prefix.extend(chunk);
+                            let input =
+                                std::io::Cursor::new(prefix).chain(file.take(u64::from(size)));
+                            return Self::decode(path, hound::WavReader::new(input)?).map(Some);
+                        }
+                        _ => {}
+                    }
+                    position = next + u64::from(size % 2);
+                }
+                return Err("Embedded WAVE has no audio data chunk.".into());
+            }
+            start = start
+                .checked_add(length + length % 2)
+                .ok_or("Invalid RIFF size.")?;
         }
-        Err("This ORC has no embedded WAVE form.".into())
+        Ok(None)
     }
 
     pub fn sample(&self, frame: f64) -> [f32; 2] {
@@ -213,8 +265,35 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires the rb2.orc sample path in NU_DIGI_ORC_TEST"]
+    fn opens_rb2_midi_and_guitar_in_one_pass() {
+        let input = std::env::var_os("NU_DIGI_ORC_TEST").unwrap();
+        let (song, status) = crate::song::Song::open_arrangement(Path::new(&input)).unwrap();
+        assert!(
+            status.starts_with("Opened MIDI and embedded WAV"),
+            "{status}"
+        );
+        assert_eq!(song.tracks.len(), 17);
+        let track = &song.tracks[16];
+        assert_eq!(track.name(), "Guitar");
+        assert_eq!(track.clips.len(), 1);
+        assert_eq!(track.clips[0].wave.samples.len(), 1_513_979);
+        assert_eq!(track.clips[0].wave.rate, 22_050);
+        assert!(!song.timeline().packets.is_empty());
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("converted.nds");
+        crate::project::save(&song, &project).unwrap();
+        assert_eq!(
+            crate::project::open(&project).unwrap().tracks[16]
+                .clips
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn reads_embedded_orc_wave_form_with_voyetra_chunk() {
-        let mut wav = Cursor::new(Vec::new());
+        let mut wav = std::io::Cursor::new(Vec::new());
         let mut writer = hound::WavWriter::new(
             &mut wav,
             hound::WavSpec {
@@ -228,7 +307,7 @@ mod tests {
         writer.write_sample(16384_i16).unwrap();
         writer.finalize().unwrap();
         let mut wav = wav.into_inner();
-        wav.splice(36..36, *b"voyl\x02\0\0\0ab");
+        wav.splice(36..36, *b"voyl\x03\0\0\0abc\0");
         let length = (wav.len() as u32 - 8).to_le_bytes();
         wav[4..8].copy_from_slice(&length);
         let mut orc = b"RIFF\x04\0\0\0RMID".to_vec();

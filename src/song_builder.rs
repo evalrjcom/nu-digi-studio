@@ -463,6 +463,7 @@ fn generate(style: &Style, key: &str, chords: &str, bpm: &str, repeats: &str) ->
             }
     };
     let limit = total_beats as Tick * 4 * step;
+    song.tracks[0].set_end(limit);
     for n in 0..total_beats * 4 {
         let phase = n % steps_per_bar;
         for (mask, key, velocity) in [
@@ -579,14 +580,18 @@ pub fn show() -> Option<Song> {
     let (mut genre_preset, mut genre_chords, mut genre_tempo) =
         (preset.clone(), chords.clone(), tempo.clone());
     style.set_callback(move |choice| {
-        let genre = &STYLES[choice.value() as usize];
+        let Some(genre) = STYLES.get(choice.value() as usize) else {
+            return;
+        };
         genre_preset.set_value(genre.progression as i32);
         genre_chords.set_value(PROGRESSIONS[genre.progression].1);
         genre_tempo.set_value(&genre.tempo.to_string());
     });
     let mut preset_chords = chords.clone();
     preset.set_callback(move |choice| {
-        preset_chords.set_value(PROGRESSIONS[choice.value() as usize].1)
+        if let Some((_, sequence)) = PROGRESSIONS.get(choice.value() as usize) {
+            preset_chords.set_value(sequence);
+        }
     });
     let mut cancel = Button::new(337, 275, 90, 28, "Cancel");
     let mut create = Button::new(442, 275, 93, 28, "Create");
@@ -596,8 +601,12 @@ pub fn show() -> Option<Song> {
     let created = Rc::clone(&result);
     let mut create_window = window.clone();
     create.set_callback(move |_| {
+        let Some(genre) = STYLES.get(style.value() as usize) else {
+            dialog::alert_default("Choose a genre.");
+            return;
+        };
         match generate(
-            &STYLES[style.value() as usize],
+            genre,
             &key.value(),
             &chords.value(),
             &tempo.value(),

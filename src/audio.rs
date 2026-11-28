@@ -323,12 +323,15 @@ impl Renderer {
             out_left.fill(0.);
             out_right.fill(0.);
             for stem in &mut self.stems {
+                // A transport update may retire a generated track before the stream restarts.
+                let Some(bus) = self.timeline.buses.get(stem.track) else {
+                    continue;
+                };
                 for (l, r) in out_left.chunks_mut(256).zip(out_right.chunks_mut(256)) {
                     let mut a = [0.; 256];
                     let mut b = [0.; 256];
                     let n = l.len();
                     stem.synth.render(&mut a[..n], &mut b[..n]);
-                    let bus = &self.timeline.buses[stem.track];
                     let effects = bus.effects();
                     if effects != [0; 3] {
                         stem.rack.process(&mut a[..n], &mut b[..n], effects);

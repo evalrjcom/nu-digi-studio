@@ -22,10 +22,6 @@ During playback and recording, the amber vertical line marks the current musical
 | Ctrl+K | Open the virtual piano. |
 | Ctrl+Z / Ctrl+Y | Undo or redo. |
 
-## Export track stems
-
-Choose **File → Export track stems** and select a destination folder. The app creates a fresh subfolder with one numbered stereo WAV per audible MIDI or WAV track, including enabled accompaniment. All files begin at the song start and have the same sample count. WAV edits, track gain, pan, EQ, and track effects are included. Master processing stays in the separate **Export WAV** mixdown. MIDI stems use the loaded SoundFont. WAV-only projects can export without one.
-
 ## Track mixer
 
 Choose **Track mixer** in the view selector. Each strip shows the track name, MIDI channel and program. Drag the vertical volume fader or horizontal pan slider, and click Mute or Solo while playing. Scroll over the mixer to reach additional tracks. Volume and pan use standard MIDI values from 0 to 127, with pan centered at 64. SoundFont instrument tracks have independent volume, pan, bank, and program even when their MIDI channels match. External MIDI devices share these settings per channel.
@@ -53,7 +49,7 @@ For longer songs, set **First beat** to move horizontally and **Top key** to cha
 
 **File → Open** accepts standard MIDI (`.mid`, `.midi`), RIFF MIDI (`.rmi`), and Voyetra Digital Orchestrator (`.orc`) with an embedded RIFF MIDI sequence. The importer uses MIDI program changes on each track's note channel, including setup on a separate track. Use a GM SoundFont for General MIDI sounds. Voyetra track patch metadata is restored as standard GM program changes when the track has no explicit startup program.
 
-If an ORC contains an embedded WAVE form, use **File → Import ORC Audio Pool** to add its raw sample pool to an audio track. Voyetra's original clip positions and proprietary mixer settings are not reconstructed. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
+When an ORC contains an embedded WAVE form, **File → Open** loads its MIDI and adds its audio pool to an audio track at project start. **File → Import ORC Audio Pool** is also available when adding audio to an existing project. Voyetra's original clip positions and proprietary mixer settings are not reconstructed. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
 
 ## Sound Blaster and MIDI routing
 
@@ -151,3 +147,51 @@ The link and part settings are stored in NDS version 3. The editor supports one 
 Choose **File → New Song from Progression**, select a genre and progression, then set the key, BPM, and repeats. The generator makes editable General MIDI tracks for drums, bass, pad, arpeggio, and rhythmic chord accompaniment. Genre settings shape the drum pattern, instruments, groove, and meter.
 
 Roman numerals are relative to the selected key. Try `I V vi IV`, `V7/V V7 I`, or use spelled chords such as `Dm7 G7 Cmaj7:8`. A suffix such as `:8` sets the duration in quarter-note beats. A slash note such as `C/E` sets the bass note. For a voicing outside the built-in chord symbols, specify increasing semitone offsets from the root, for example `C[0+2+7+13]`. Use a GM SoundFont or MIDI output to hear the generated song.
+
+### Offline VST2 and VST3 export
+
+Studio can render through one installed VST effect or instrument in a separate
+Python host process. This does not require Python for regular Studio playback
+or exports. Use Python 3.12 x64 with a DawDreamer 0.9.0 wheel and NumPy. For
+example, create a virtual environment and install the host dependencies:
+
+```
+python -m venv .vst-host
+python -m pip --python .vst-host install dawdreamer==0.9.0 numpy
+```
+
+Set `NU_DIGI_STUDIO_VST_PYTHON` to the absolute path to
+`.vst-host/Scripts/python.exe` on Windows or `.vst-host/bin/python` on Linux
+before launching Studio. The host and plug-in must be built for the same OS and
+architecture. Use a VST2 DLL on Windows or shared object on Linux, or select a
+VST3 bundle. The installed DawDreamer build must support the selected format.
+
+- **File → Export through VST → Effect** applies a stereo insert to the full
+  exported mix. It uses a SoundFont for existing MIDI tracks, as regular WAV
+  export does.
+- **File → Export through VST → Instrument** renders the audible project MIDI
+  through one instrument and adds two seconds for release. Import the rendered
+  WAV into the project to use it as a track. This export uses the instrument's
+  default configuration.
+- Each export writes a 44.1 kHz stereo, 16-bit WAV. Offline export has a
+  ten-minute length limit. Studio also exposes
+  `--vst-effect INPUT.wav PLUGIN OUTPUT.wav` and
+  `--vst-instrument INPUT.mid PLUGIN OUTPUT.wav` for command-line use. The effect
+  CLI expects 44.1 kHz stereo PCM16 input.
+
+Select a MIDI track and use **Track → Bounce MIDI through VST Instrument** to
+render just that track. Choose the installed instrument and the WAV destination.
+The bounce keeps the original song timing and adds a new audio track from the
+start of the project. Studio mutes the source MIDI track after a successful
+render. Use Undo to remove the audio track and restore the MIDI track's original
+mute/solo settings. Keep the rendered WAV alongside the project. The plug-in is
+used during offline rendering; MIDI edits require a new bounce.
+
+### WAV stem export
+
+Choose **File → Export WAV Stems** and select a destination folder. Studio creates
+a new subfolder with one numbered stereo 44.1 kHz, 16-bit WAV for each audible
+MIDI or WAV track, including enabled accompaniment. Mute and solo apply. All
+stems start at project zero and have the same length. Track mixer settings
+and effects are included. Master effects are available on the regular stereo mix
+export. Load an SF2 SoundFont before exporting MIDI stems.
