@@ -12,6 +12,7 @@ mod project;
 mod recording;
 mod rhythm;
 mod song;
+mod song_builder;
 mod track_view;
 mod wave;
 
@@ -59,6 +60,7 @@ struct GridPoint {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    NewFromProgression,
     LinkAccompaniment,
     ShapeAccompaniment(usize),
     FollowAccompaniment,
@@ -420,6 +422,11 @@ impl Ui {
         menu.set_color(PANEL);
         for (path, key, action) in [
             ("File/New", Some('n'), Action::New),
+            (
+                "File/New Song from Progression…",
+                None,
+                Action::NewFromProgression,
+            ),
             ("File/Open…", Some('o'), Action::Open),
             ("File/Save Project", Some('s'), Action::Save),
             ("File/Save Project As…", None, Action::SaveAs),
@@ -1971,6 +1978,17 @@ fn apply(
                 model.playback = None;
                 ui.win.hide();
                 return Ok(false);
+            }
+        }
+        Action::NewFromProgression => {
+            if let Some(song) = song_builder::show().filter(|_| discard_ok(model)) {
+                model.replace(song, None, true);
+                model.track_view = true;
+                model.tracks_only = true;
+                model.mixer = false;
+                model.track = 1;
+                ui.status
+                    .set_label("Generated five editable accompaniment tracks.");
             }
         }
         Action::New | Action::Demo | Action::Open => {

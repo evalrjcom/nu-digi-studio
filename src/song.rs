@@ -774,6 +774,12 @@ impl Song {
         60_000_000.0 / f64::from(tempo)
     }
 
+    pub fn set_meter(&mut self, beats: u8) {
+        self.tracks[0]
+            .events
+            .push((0, Event::Meta(MetaMessage::TimeSignature(beats, 2, 24, 8))));
+    }
+
     pub fn set_tempo(&mut self, bpm: f64) {
         for track in &mut self.tracks {
             track.events.retain(|(tick, event)| {

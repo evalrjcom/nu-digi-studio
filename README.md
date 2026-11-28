@@ -141,3 +141,9 @@ The chord ruler above each beat ruler shows detected chord changes at their musi
 Select notes in the piano roll and choose **Edit → Harmony → Accompaniment → Link Progression**, or enter the range directly in ticks. The linked bass, pad, and arpeggio use the detected chords in that range. Use **Settings** to set each part's pitch limits, notes per beat, swing, gate, and velocity. **Preview Together** plays the arrangement from the linked range's start. **Toggle Follow Chords** enables or mutes linked generation. Enabled parts are regenerated from the current arrangement at playback and WAV export. **Convert to MIDI** turns the group into three editable tracks in one undoable step. Convert before MIDI export to include the parts in the MIDI file.
 
 The link and part settings are stored in NDS version 3. The editor supports one linked group per project and still reads versions 1 and 2.
+
+### New song from a progression
+
+Choose **File → New Song from Progression**, select a genre and progression, then set the key, BPM, and repeats. The generator makes editable General MIDI tracks for drums, bass, pad, arpeggio, and rhythmic chord accompaniment. Genre settings shape the drum pattern, instruments, groove, and meter.
+
+Roman numerals are relative to the selected key. Try `I V vi IV`, `V7/V V7 I`, or use spelled chords such as `Dm7 G7 Cmaj7:8`. A suffix such as `:8` sets the duration in quarter-note beats. A slash note such as `C/E` sets the bass note. For a voicing outside the built-in chord symbols, specify increasing semitone offsets from the root, for example `C[0+2+7+13]`. Use a GM SoundFont or MIDI output to hear the generated song.
