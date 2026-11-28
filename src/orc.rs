@@ -75,10 +75,8 @@ impl<'a> PeakIndex<'a> {
             .map(|(&key, at)| (key, at.len()))
             .filter(|&(key, count)| {
                 let bytes = key.to_be_bytes();
-                let peaks: Vec<[u8; 4]> = bytes
-                    .chunks_exact(4)
-                    .map(|peak| peak.try_into().expect("4-byte peak"))
-                    .collect();
+                // Borrowed fixed-size views: no per-key allocation or fallible conversion.
+                let (peaks, _) = bytes.as_chunks::<4>();
                 count == 1
                     && peaks.iter().all(|&peak| audible(peak))
                     && peaks.windows(2).any(|pair| pair[0] != pair[1])
@@ -109,7 +107,7 @@ impl<'a> PeakIndex<'a> {
     fn key(&self, start: usize, end: usize) -> u128 {
         let w = self.window;
         let mut bytes = [0; KEY_BYTES];
-        for (i, slot) in bytes.chunks_exact_mut(4).enumerate() {
+        for (i, slot) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let from = start + i * w;
             let to = if i + 1 == KEY_PEAKS { end } else { from + w };
             slot.copy_from_slice(&self.peak(from..to));
