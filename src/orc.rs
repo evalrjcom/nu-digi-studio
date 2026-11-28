@@ -1,495 +1,162 @@
-//! Voyetra Digital Orchestrator (`.orc`) audio-pool recovery.
+//! Voyetra Digital Orchestrator (`.orc`) audio-lane layout.
 //!
-//! An ORC keeps every digital-audio take back to back in one WAVE `data`
-//! chunk. Its private `voyl` chunk caches overview peaks: one big-endian
-//! `(max, min)` i16 pair per `window` source frames (100 in shipped files).
-//! The peak grid restarts on the first frame of each take, and page headers are
-//! interleaved with the peaks. Pool peaks therefore reproduce the cache only at
-//! the phase (`start % window`) of the take they belong to. A change of phase
-//! marks a take boundary, and the take's final partial peak pins it to a frame.
+//! An ORC keeps all recorded audio in one WAVE `data` chunk. Its private
+//! `voyl` chunk describes how that pool is cut into blocks and where each
+//! block plays on the song's audio tracks. Integers are MIDI-style
+//! variable-length quantities (VLQ):
 //!
-//! No decodable song position for a take has been identified in the format, so
-//! each take is placed by aligning its pitch-class profile and onsets with the
-//! sequence's MIDI notes. Takes are trimmed views of the pool (`ClipEdit`), so
-//! projects keep referencing the original ORC and need no format change.
+//! ```text
+//! voyl   := 0x00 version:u8 block_count:vlq block{block_count} 0x00 lane_count:vlq lane{lane_count}
+//! block  := pool_frame:vlq frames:vlq peaks:vlq window:vlq peak{peaks}   ; peaks = frames / window + 1
+//! peak   := max:i16be min:i16be                                          ; overview only
+//! lane   := pair_count:vlq (gap:vlq block_ref:vlq){pair_count}
+//! ```
+//!
+//! Lane *n* belongs to the *n*-th track flagged as an audio lane (sequencer
+//! setting 0x14 = 1). Its pairs form a timeline from song start, in pool sample
+//! frames: advance by `gap`, then play block `block_ref - 1` (0 = no block).
+//! Blocks that continue each other in both time and pool become one clip.
+//! Clips are trimmed views of the shared pool (`ClipEdit`), so projects keep
+//! referencing the original ORC and need no format change.
 
 use crate::song::{Song, Tick};
 use crate::wave::{Clip, ClipEdit, Wave};
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Range,
-    sync::Arc,
-};
+use std::{ops::Range, sync::Arc};
 
-const DEFAULT_WINDOW: usize = 100;
-/// Near-silent peaks match everywhere, so they cannot identify a phase.
-const LOUD: u16 = 256;
-/// Probe every fourth peak position per phase; a take still gets ~50 votes a second.
-const STRIDE: usize = 4;
-/// A phase run needs this many votes to count as a take rather than a chance match.
-const MIN_RUN_VOTES: u32 = 20;
-/// Alignment grid for chroma matching and the finer onset refinement.
-const HOP_MICROS: u64 = 50_000;
-const ONSET_MICROS: u64 = 10_000;
-/// The best alignment must beat the median shift by this ratio to be trusted.
-const CONFIDENCE: f32 = 1.45;
 /// Voyetra's default audio-track volume; mapped to unity gain.
 const ORC_UNITY_VOLUME: u32 = 64;
+/// Leading zero byte, then the format version seen in every known file.
+const VOYL_MAGIC: u8 = 0x00;
+/// More lanes than this is not a real song and would only create junk tracks.
+const MAX_LANES: u32 = 256;
 
+/// One clip on a lane: where it plays and which pool frames it plays.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Take {
+pub struct Region {
+    /// Song position in pool sample frames from the start.
+    pub at: u64,
     pub frames: Range<u32>,
-    pub start_micros: u64,
-    pub aligned: bool,
 }
 
-/// Consecutive peaks per lookup key. Clipped or dense audio repeats single
-/// peaks often, so four in a row keep chance matches negligible.
-const KEY_PEAKS: usize = 4;
-const KEY_BYTES: usize = KEY_PEAKS * 4;
-
-struct PeakIndex<'a> {
-    pcm: &'a [i16],
-    cache: &'a [u8],
-    window: usize,
-    loud: HashSet<u128>,
-    offsets: HashMap<u128, Vec<u32>>,
+/// Decoded `voyl` placement: one region list per Voyetra audio lane.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub lanes: Vec<Vec<Region>>,
 }
 
-fn audible(peak: [u8; 4]) -> bool {
-    i16::from_be_bytes([peak[0], peak[1]]).unsigned_abs() >= LOUD
-        || i16::from_be_bytes([peak[2], peak[3]]).unsigned_abs() >= LOUD
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
 }
 
-impl<'a> PeakIndex<'a> {
-    fn new(pcm: &'a [i16], cache: &'a [u8], window: usize) -> Self {
-        let mut offsets: HashMap<u128, Vec<u32>> = HashMap::with_capacity(cache.len());
-        for (offset, bytes) in cache.windows(KEY_BYTES).enumerate() {
-            let key = u128::from_be_bytes(bytes.try_into().expect("key-sized window"));
-            offsets.entry(key).or_default().push(offset as u32);
-        }
-        // Clipped or looped audio repeats whole peak runs at every phase. Only a
-        // key that occurs once in the cache can identify where a take sits.
-        let loud = offsets
-            .iter()
-            .map(|(&key, at)| (key, at.len()))
-            .filter(|&(key, count)| {
-                let bytes = key.to_be_bytes();
-                // Borrowed fixed-size views: no per-key allocation or fallible conversion.
-                let (peaks, _) = bytes.as_chunks::<4>();
-                count == 1
-                    && peaks.iter().all(|&peak| audible(peak))
-                    && peaks.windows(2).any(|pair| pair[0] != pair[1])
-            })
-            .map(|(key, _)| key)
-            .collect();
-        Self {
-            pcm,
-            cache,
-            window,
-            loud,
-            offsets,
-        }
+impl Reader<'_> {
+    fn byte(&mut self) -> Result<u8, &'static str> {
+        let byte = *self.bytes.get(self.at).ok_or("voyl ends early")?;
+        self.at += 1;
+        Ok(byte)
     }
 
-    fn peak(&self, range: Range<usize>) -> [u8; 4] {
-        let (high, low) = self.pcm[range]
-            .iter()
-            .fold((i16::MIN, i16::MAX), |(high, low), &v| {
-                (high.max(v), low.min(v))
-            });
-        let [a, b] = high.to_be_bytes();
-        let [c, d] = low.to_be_bytes();
-        [a, b, c, d]
-    }
-
-    /// Peaks of `KEY_PEAKS - 1` full windows starting at `start`, then the range ending at `end`.
-    fn key(&self, start: usize, end: usize) -> u128 {
-        let w = self.window;
-        let mut bytes = [0; KEY_BYTES];
-        for (i, slot) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let from = start + i * w;
-            let to = if i + 1 == KEY_PEAKS { end } else { from + w };
-            slot.copy_from_slice(&self.peak(from..to));
-        }
-        u128::from_be_bytes(bytes)
-    }
-
-    /// `KEY_PEAKS` consecutive full peaks starting at `start` appear in the cache.
-    fn hit(&self, start: usize) -> bool {
-        let span = KEY_PEAKS * self.window;
-        start + span <= self.pcm.len() && self.loud.contains(&self.key(start, start + span))
-    }
-
-    /// The old take's last full peaks followed by its partial final peak ending at `end`.
-    fn closes_at(&self, end: usize, old_phase: usize) -> bool {
-        let w = self.window;
-        let lead = (KEY_PEAKS - 1) * w;
-        if end <= old_phase + lead {
-            return false;
-        }
-        let last = old_phase + (end - 1 - old_phase) / w * w;
-        if last < lead || last >= end {
-            return false;
-        }
-        // Silence matches anywhere, so the old take's last full peak must be audible.
-        if !audible(self.peak(last - w..last)) {
-            return false;
-        }
-        let Some(found) = self.offsets.get(&self.key(last - lead, end)) else {
-            return false;
-        };
-        // Peaks of nearby phases often agree, and a partial window often keeps
-        // its full window's extremes, so a match alone is common inside either
-        // take. Only the real end is followed in the cache by a header rather
-        // than by the next peak of the old grid or of the new one.
-        let n = self.pcm.len();
-        let continuations: Vec<[u8; 4]> = [end, last + w]
-            .into_iter()
-            .filter(|&from| from + w <= n)
-            .map(|from| self.peak(from..from + w))
-            .collect();
-        found.iter().any(|&offset| {
-            let after = offset as usize + KEY_BYTES;
-            self.cache
-                .get(after..after + 4)
-                .is_none_or(|bytes| continuations.iter().all(|peak| bytes != peak))
-        })
-    }
-}
-
-fn pcm16(wave: &Wave) -> Vec<i16> {
-    wave.samples
-        .iter()
-        .map(|frame| (frame[0] * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
-        .collect()
-}
-
-/// Returns dominant (phase, first bucket, last bucket, votes) runs across the pool.
-fn phase_runs(index: &PeakIndex<'_>, bucket: usize) -> Vec<(usize, usize, usize, u32)> {
-    let (n, w) = (index.pcm.len(), index.window);
-    let buckets = n.div_ceil(bucket);
-    let mut votes = vec![0_u32; buckets * w];
-    for phase in 0..w {
-        let mut start = phase;
-        while start + KEY_PEAKS * w <= n {
-            if index.hit(start) {
-                votes[start / bucket * w + phase] += 1;
-            }
-            start += w * STRIDE;
-        }
-    }
-    let mut runs: Vec<(usize, usize, usize, u32)> = Vec::new();
-    for (b, row) in votes.chunks_exact(w).enumerate() {
-        let Some((phase, &count)) = row
-            .iter()
-            .enumerate()
-            .max_by_key(|&(phase, count)| (*count, std::cmp::Reverse(phase)))
-        else {
-            continue;
-        };
-        if count == 0 {
-            continue;
-        }
-        match runs.last_mut() {
-            Some(run) if run.0 == phase => {
-                run.2 = b;
-                run.3 += count;
-            }
-            _ => runs.push((phase, b, b, count)),
-        }
-    }
-    // Drop chance matches, then merge the neighbours they separated.
-    runs.retain(|run| run.3 >= MIN_RUN_VOTES);
-    let mut merged: Vec<(usize, usize, usize, u32)> = Vec::with_capacity(runs.len());
-    for run in runs {
-        match merged.last_mut() {
-            Some(last) if last.0 == run.0 => {
-                last.2 = run.2;
-                last.3 += run.3;
-            }
-            _ => merged.push(run),
-        }
-    }
-    merged
-}
-
-/// Splits an ORC pool into its takes. Without a usable cache the pool is one take.
-pub fn split_takes(wave: &Wave, cache: &[u8]) -> Vec<Range<u32>> {
-    let whole = std::iter::once(0..wave.samples.len() as u32).collect::<Vec<_>>();
-    if cache.len() < 64 || wave.samples.len() < 4 * DEFAULT_WINDOW {
-        return whole;
-    }
-    let pcm = pcm16(wave);
-    // The first page header ends with the frames-per-peak byte.
-    let mut windows = vec![DEFAULT_WINDOW];
-    if let Some(&w) = cache.get(9) {
-        if (16..=255).contains(&w) && usize::from(w) != DEFAULT_WINDOW {
-            windows.insert(0, usize::from(w));
-        }
-    }
-    let bucket = (wave.rate as usize).max(1_000);
-    let Some((index, runs)) = windows
-        .into_iter()
-        .map(|window| {
-            let index = PeakIndex::new(&pcm, cache, window);
-            let runs = phase_runs(&index, bucket);
-            (index, runs)
-        })
-        .max_by_key(|(_, runs)| runs.iter().map(|run| run.3).sum::<u32>())
-    else {
-        return whole;
-    };
-    if runs.len() < 2 {
-        return whole;
-    }
-    let (n, w) = (pcm.len(), index.window);
-    let mut bounds = vec![0_usize];
-    for pair in runs.windows(2) {
-        let (old_phase, _, old_last, _) = pair[0];
-        let (new_phase, new_first, _, _) = pair[1];
-        // The boundary lies between the old run's last bucket and the new run's first.
-        let low = old_last.saturating_sub(1) * bucket;
-        let high = ((new_first + 1) * bucket).min(n);
-        let candidates = || (new_phase..high).step_by(w).skip_while(move |&s| s <= low);
-        // Only the true end of a take is followed in the cache by the next take's
-        // header instead of the continuation peak.
-        let start = candidates()
-            .find(|&s| index.closes_at(s, old_phase))
-            .or_else(|| candidates().find(|&s| s >= new_first * bucket));
-        if let Some(start) = start {
-            if start > *bounds.last().expect("nonempty") && start < n {
-                bounds.push(start);
+    /// VLQ limited to 4 bytes (28 bits), as in Standard MIDI Files, so values fit in u32.
+    fn vlq(&mut self) -> Result<u32, &'static str> {
+        let mut value = 0_u32;
+        for _ in 0..4 {
+            let byte = self.byte()?;
+            value = value << 7 | u32::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                return Ok(value);
             }
         }
+        Err("voyl number is too long")
     }
-    bounds.push(n);
-    bounds
-        .windows(2)
-        .map(|pair| pair[0] as u32..pair[1] as u32)
-        .collect()
+
+    fn skip(&mut self, count: usize) -> Result<(), &'static str> {
+        let end = self.at.checked_add(count).ok_or("voyl size overflow")?;
+        if end > self.bytes.len() {
+            return Err("voyl block overview ends early");
+        }
+        self.at = end;
+        Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.at
+    }
 }
 
-/// Real radix-2 FFT magnitude spectrum, in place over `re`/`im`.
-fn fft(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
+/// Decodes the `voyl` chunk against a pool of `pool_frames` frames.
+/// Every count and reference is validated before use; malformed input is an error, never a panic.
+pub fn layout(voyl: &[u8], pool_frames: u32) -> Result<Layout, &'static str> {
+    let mut read = Reader { bytes: voyl, at: 0 };
+    if read.byte()? != VOYL_MAGIC {
+        return Err("unrecognized voyl header");
     }
-    let mut len = 2;
-    while len <= n {
-        let angle = -2.0 * std::f32::consts::PI / len as f32;
-        let (sin, cos) = angle.sin_cos();
-        for chunk in (0..n).step_by(len) {
-            let (mut wr, mut wi) = (1.0_f32, 0.0_f32);
-            for k in 0..len / 2 {
-                let (a, b) = (chunk + k, chunk + k + len / 2);
-                let tr = re[b] * wr - im[b] * wi;
-                let ti = re[b] * wi + im[b] * wr;
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
-                (wr, wi) = (wr * cos - wi * sin, wr * sin + wi * cos);
+    let _version = read.byte()?;
+    let block_count = read.vlq()?;
+    // Each block needs at least 4 header bytes and one peak: bound the allocation by the input.
+    if block_count as usize > read.remaining() / 8 {
+        return Err("voyl block count exceeds its size");
+    }
+    let mut blocks = Vec::with_capacity(block_count as usize);
+    for _ in 0..block_count {
+        let start = read.vlq()?;
+        let frames = read.vlq()?;
+        let peaks = read.vlq()?;
+        let window = read.vlq()?;
+        if window == 0 || peaks != frames / window + 1 {
+            return Err("voyl block overview does not match its length");
+        }
+        let end = start.checked_add(frames).ok_or("voyl block overflows")?;
+        if frames == 0 || end > pool_frames {
+            return Err("voyl block lies outside the audio pool");
+        }
+        read.skip(peaks as usize * 4)?;
+        blocks.push(start..end);
+    }
+    if read.byte()? != 0 {
+        return Err("voyl lane table is missing");
+    }
+    let lane_count = read.vlq()?;
+    if lane_count > MAX_LANES {
+        return Err("voyl lists too many audio lanes");
+    }
+    let mut lanes = Vec::with_capacity(lane_count as usize);
+    for _ in 0..lane_count {
+        let pairs = read.vlq()?;
+        // A pair is at least two bytes.
+        if pairs as usize > read.remaining() / 2 {
+            return Err("voyl lane is longer than its data");
+        }
+        let mut time = 0_u64;
+        let mut regions: Vec<Region> = Vec::new();
+        for _ in 0..pairs {
+            time += u64::from(read.vlq()?);
+            let reference = read.vlq()?;
+            if reference == 0 {
+                continue;
             }
-        }
-        len <<= 1;
-    }
-}
-
-fn normalize(frame: &mut [f32; 12]) {
-    let norm = frame.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > 1e-9 {
-        frame.iter_mut().for_each(|v| *v /= norm);
-    }
-}
-
-fn audio_chroma(wave: &Wave, frames: Range<u32>) -> Vec<[f32; 12]> {
-    let rate = wave.rate as usize;
-    let size = (rate * 18 / 100).next_power_of_two().clamp(1024, 16_384);
-    let hop = (rate as u64 * HOP_MICROS / 1_000_000).max(1) as usize;
-    let source = &wave.samples[frames.start as usize..frames.end as usize];
-    let window: Vec<f32> = (0..size)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / size as f32).cos())
-        .collect();
-    let classes: Vec<Option<usize>> = (0..size / 2)
-        .map(|bin| {
-            let hz = bin as f32 * rate as f32 / size as f32;
-            (80.0..=2_000.0)
-                .contains(&hz)
-                .then(|| ((12.0 * (hz / 440.0).log2()).round() as i32 + 9).rem_euclid(12) as usize)
-        })
-        .collect();
-    let (mut re, mut im) = (vec![0.0; size], vec![0.0; size]);
-    let mut out = Vec::with_capacity(source.len() / hop + 1);
-    let mut start = 0;
-    while start < source.len() {
-        let mut energy = 0.0;
-        for i in 0..size {
-            let s = source.get(start + i).map_or(0.0, |f| (f[0] + f[1]) * 0.5);
-            energy += s * s;
-            re[i] = s * window[i];
-            im[i] = 0.0;
-        }
-        let mut chroma = [0.0; 12];
-        if energy / size as f32 > 1e-7 {
-            fft(&mut re, &mut im);
-            for (bin, class) in classes.iter().enumerate() {
-                if let Some(class) = class {
-                    chroma[*class] += (re[bin] * re[bin] + im[bin] * im[bin]).sqrt();
+            let block = blocks
+                .get(reference as usize - 1)
+                .ok_or("voyl lane refers to a missing block")?
+                .clone();
+            let length = u64::from(block.end - block.start);
+            match regions.last_mut() {
+                // Consecutive blocks of one recording are one clip.
+                Some(last)
+                    if last.frames.end == block.start
+                        && last.at + u64::from(last.frames.end - last.frames.start) == time =>
+                {
+                    last.frames.end = block.end;
                 }
+                _ => regions.push(Region {
+                    at: time,
+                    frames: block,
+                }),
             }
-            normalize(&mut chroma);
+            time += length;
         }
-        out.push(chroma);
-        start += hop;
+        lanes.push(regions);
     }
-    out
-}
-
-fn audio_onsets(wave: &Wave, frames: Range<u32>) -> Vec<f32> {
-    let hop = (wave.rate as u64 * ONSET_MICROS / 1_000_000).max(1) as usize;
-    let source = &wave.samples[frames.start as usize..frames.end as usize];
-    let mut previous = 0.0_f32;
-    source
-        .chunks(hop)
-        .map(|chunk| {
-            let rms = (chunk.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum::<f32>()
-                / (2 * chunk.len()) as f32)
-                .sqrt();
-            let level = (rms + 1e-4).ln();
-            let rise = (level - previous).max(0.0);
-            previous = level;
-            rise
-        })
-        .collect()
-}
-
-/// Sounding MIDI notes as (start µs, end µs, key, drum).
-fn midi_notes(song: &Song) -> Vec<(u64, u64, u8, bool)> {
-    let timeline = song.timeline();
-    let mut open = std::collections::HashMap::new();
-    let mut notes = Vec::new();
-    for packet in &timeline.packets {
-        let [status, key, velocity] = packet.bytes;
-        let channel = status & 15;
-        let id = (packet.track, channel, key);
-        match status & 0xf0 {
-            0x90 if velocity > 0 => {
-                open.insert(id, packet.micros);
-            }
-            0x80 | 0x90 => {
-                if let Some(start) = open.remove(&id) {
-                    notes.push((start, packet.micros.max(start), key, channel == 9));
-                }
-            }
-            _ => {}
-        }
-    }
-    notes
-}
-
-fn best_shift(take: &[[f32; 12]], song: &[[f32; 12]]) -> Option<(usize, f32, f32)> {
-    let minimum = (take.len() / 4).max(1);
-    let scores: Vec<f32> = (0..song.len().saturating_sub(minimum) + 1)
-        .map(|shift| {
-            let k = take.len().min(song.len() - shift);
-            let dot: f32 = take[..k]
-                .iter()
-                .zip(&song[shift..shift + k])
-                .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>())
-                .sum();
-            // Frames past the song's end count as silence, so a late shift
-            // cannot score well from a small overlap.
-            dot / take.len().min(song.len()) as f32
-        })
-        .collect();
-    let (shift, best) = scores
-        .iter()
-        .copied()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    let mut sorted = scores;
-    sorted.sort_by(f32::total_cmp);
-    Some((shift, best, sorted[sorted.len() / 2]))
-}
-
-/// Estimates each take's song position from the MIDI it was played against.
-pub fn estimate_starts(song: &Song, wave: &Wave, takes: &[Range<u32>]) -> Vec<Take> {
-    let notes = midi_notes(song);
-    let end = notes.iter().map(|n| n.1).max().unwrap_or(0);
-    let first_note = notes.iter().map(|n| n.0).min().unwrap_or(0);
-    let mut song_chroma = vec![[0.0_f32; 12]; (end / HOP_MICROS + 1) as usize];
-    let mut song_onsets = vec![0.0_f32; (end / ONSET_MICROS + 2) as usize];
-    for &(start, stop, key, drum) in &notes {
-        song_onsets[(start / ONSET_MICROS) as usize] += 1.0;
-        if !drum {
-            for frame in
-                &mut song_chroma[(start / HOP_MICROS) as usize..=(stop / HOP_MICROS) as usize]
-            {
-                frame[usize::from(key % 12)] += 1.0;
-            }
-        }
-    }
-    song_chroma.iter_mut().for_each(normalize);
-    let estimates: Vec<Option<u64>> = takes
-        .iter()
-        .map(|frames| {
-            if notes.is_empty() {
-                return None;
-            }
-            let chroma = audio_chroma(wave, frames.clone());
-            let (shift, best, median) = best_shift(&chroma, &song_chroma)?;
-            if best <= 0.0 || best < median * CONFIDENCE {
-                return None;
-            }
-            // Refine the 50 ms chroma grid with onsets inside ±100 ms.
-            let onsets = audio_onsets(wave, frames.clone());
-            let scale = (HOP_MICROS / ONSET_MICROS) as usize;
-            let center = shift * scale;
-            let span = onsets.len().min(6_000);
-            let refined = (center.saturating_sub(10)..=center + 10)
-                .filter(|&s| s < song_onsets.len())
-                .max_by(|&a, &b| {
-                    let score = |s: usize| -> f32 {
-                        onsets[..span]
-                            .iter()
-                            .zip(song_onsets[s..].iter())
-                            .map(|(x, y)| x * y)
-                            .sum()
-                    };
-                    score(a).total_cmp(&score(b)).then(b.cmp(&a))
-                })
-                .unwrap_or(center);
-            Some(refined as u64 * ONSET_MICROS)
-        })
-        .collect();
-    let mut confident: Vec<u64> = estimates.iter().flatten().copied().collect();
-    confident.sort_unstable();
-    // Voyetra records takes from a shared punch-in, so an unaligned take follows the others.
-    let fallback = confident
-        .get(confident.len().saturating_sub(1) / 2)
-        .copied()
-        .unwrap_or(first_note);
-    takes
-        .iter()
-        .zip(estimates)
-        .map(|(frames, estimate)| Take {
-            frames: frames.clone(),
-            start_micros: estimate.unwrap_or(fallback),
-            aligned: estimate.is_some(),
-        })
-        .collect()
+    Ok(Layout { lanes })
 }
 
 fn apply_orc_mix(track: &crate::song::Track) {
@@ -503,50 +170,81 @@ fn apply_orc_mix(track: &crate::song::Track) {
     }
 }
 
-/// Places every take of an ORC pool on its Voyetra audio lane and returns a status line.
-pub fn arrange(song: &mut Song, wave: Arc<Wave>, cache: &[u8]) -> String {
-    let ranges = split_takes(&wave, cache);
-    let takes = estimate_starts(song, &wave, &ranges);
+/// Song micros of a pool frame position; saturates instead of overflowing.
+pub fn frame_micros(frames: u64, rate: u32) -> u64 {
+    let micros = u128::from(frames) * 1_000_000 / u128::from(rate.max(1));
+    u64::try_from(micros).unwrap_or(u64::MAX)
+}
+
+/// A clip playing `frames` of the pool at song tick `start`.
+pub fn clip(wave: &Arc<Wave>, frames: Range<u32>, start: Tick) -> Clip {
+    Clip {
+        start,
+        edit: ClipEdit {
+            first: frames.start,
+            last: frames.end,
+            ..ClipEdit::full(wave)
+        },
+        wave: wave.clone(),
+    }
+}
+
+/// Places the ORC pool on its Voyetra audio lanes and returns a status line.
+pub fn arrange(song: &mut Song, wave: Arc<Wave>, voyl: &[u8]) -> String {
+    let lanes = match layout(voyl, wave.samples.len() as u32) {
+        Ok(layout) => layout.lanes,
+        Err(error) => {
+            // Unknown layout: keep all audio reachable rather than guess positions.
+            song.add_track();
+            let index = song.tracks.len() - 1;
+            song.tracks[index].rename("ORC audio pool");
+            let all = 0..wave.samples.len() as u32;
+            song.tracks[index].clips.push(clip(&wave, all, 0));
+            return format!(
+                "Opened MIDI. ORC audio placement could not be read ({error}); \
+                 the whole audio pool is on one track at the start."
+            );
+        }
+    };
     let clock = song.tempo_clock();
-    let mut lanes: Vec<usize> = song
+    let mut tracks: Vec<usize> = song
         .tracks
         .iter()
         .enumerate()
         .filter(|(_, track)| track.is_orc_audio_lane())
         .map(|(index, _)| index)
         .collect();
-    for (number, take) in takes.iter().enumerate() {
-        let index = if number < lanes.len() {
-            lanes[number]
-        } else {
-            song.add_track();
-            let index = song.tracks.len() - 1;
-            song.tracks[index].rename(&format!("ORC take {}", number + 1));
-            lanes.push(index);
-            index
+    let mut clips = 0;
+    for (number, regions) in lanes.iter().enumerate() {
+        if regions.is_empty() {
+            continue;
+        }
+        let index = match tracks.get(number) {
+            Some(&index) => index,
+            None => {
+                song.add_track();
+                let index = song.tracks.len() - 1;
+                song.tracks[index].rename(&format!("ORC audio lane {}", number + 1));
+                tracks.push(index);
+                index
+            }
         };
         let track = &mut song.tracks[index];
         apply_orc_mix(track);
-        track.clips.push(Clip {
-            start: clock(take.start_micros) as Tick,
-            edit: ClipEdit {
-                first: take.frames.start,
-                last: take.frames.end,
-                ..ClipEdit::full(&wave)
-            },
-            wave: wave.clone(),
-        });
-    }
-    let aligned = takes.iter().filter(|take| take.aligned).count();
-    match takes.len() {
-        1 if aligned == 1 => "Opened MIDI and the ORC audio take, aligned to the music.".into(),
-        1 => "Opened MIDI and the ORC audio take. Check its position in Track View.".into(),
-        count if aligned == count => {
-            format!("Opened MIDI and {count} ORC audio takes on their tracks, aligned to the music.")
+        for region in regions {
+            let start = clock(frame_micros(region.at, wave.rate));
+            track.clips.push(clip(&wave, region.frames.clone(), start));
+            clips += 1;
         }
-        count => format!(
-            "Opened MIDI and {count} ORC audio takes on their tracks · {aligned} aligned to the music; drag the rest if needed."
-        ),
+    }
+    let used = lanes.iter().filter(|lane| !lane.is_empty()).count();
+    match (clips, used) {
+        (0, _) => "Opened MIDI. The ORC audio pool has no placed clips.".into(),
+        (1, _) => "Opened MIDI and placed the ORC audio clip on its track.".into(),
+        (clips, 1) => format!("Opened MIDI and placed {clips} ORC audio clips on their track."),
+        (clips, used) => {
+            format!("Opened MIDI and placed {clips} ORC audio clips on {used} audio tracks.")
+        }
     }
 }
 
@@ -554,148 +252,179 @@ pub fn arrange(song: &mut Song, wave: Arc<Wave>, cache: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn noise(len: usize, seed: u32) -> Vec<i16> {
-        // xorshift64* with a slowly varying envelope, like a played part.
-        let mut state =
-            0x9e37_79b9_7f4a_7c15_u64 ^ u64::from(seed).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        (0..len)
-            .map(|i| {
-                state ^= state >> 12;
-                state ^= state << 25;
-                state ^= state >> 27;
-                let r = (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 48) as u16 as i16;
-                let envelope = 0.35 + 0.3 * ((i as f32 / 700.0).sin() + 1.0);
-                (f32::from(r) * envelope) as i16
-            })
-            .collect()
+    fn vlq(out: &mut Vec<u8>, value: u32) {
+        let mut groups = vec![(value & 0x7f) as u8];
+        let mut rest = value >> 7;
+        while rest > 0 {
+            groups.push((rest & 0x7f) as u8 | 0x80);
+            rest >>= 7;
+        }
+        out.extend(groups.iter().rev());
     }
 
-    fn cache_for(takes: &[Vec<i16>]) -> Vec<u8> {
-        let mut cache = vec![0, 0x0b, 0x10, 0x00, 0x8a, 0xe2, 0x10, 0x8d, 0x65, 0x64];
-        for (number, take) in takes.iter().enumerate() {
-            if number > 0 {
-                cache.extend([0xe0, 0xb8, 0x3a, 0x8a, 0xe2, 0x10, 0x8d, 0x65, 0x64]);
+    /// Builds a voyl chunk from `(pool start, frames)` blocks and `(gap, ref)` lanes.
+    fn voyl(blocks: &[(u32, u32)], lanes: &[&[(u32, u32)]]) -> Vec<u8> {
+        let mut out = vec![0, 0x0b];
+        vlq(&mut out, blocks.len() as u32);
+        for &(start, frames) in blocks {
+            for value in [start, frames, frames / 100 + 1, 100] {
+                vlq(&mut out, value);
             }
-            for chunk in take.chunks(DEFAULT_WINDOW) {
-                let high = *chunk.iter().max().unwrap();
-                let low = *chunk.iter().min().unwrap();
-                cache.extend(high.to_be_bytes());
-                cache.extend(low.to_be_bytes());
+            out.extend(std::iter::repeat_n(0x11, (frames / 100 + 1) as usize * 4));
+        }
+        out.push(0);
+        vlq(&mut out, lanes.len() as u32);
+        for lane in lanes {
+            vlq(&mut out, lane.len() as u32);
+            for &(gap, reference) in *lane {
+                vlq(&mut out, gap);
+                vlq(&mut out, reference);
             }
         }
-        cache
+        out
     }
 
-    fn wave_of(pcm: &[i16]) -> Wave {
-        Wave {
-            path: "pool.orc".into(),
-            rate: 22_050,
-            samples: pcm.iter().map(|&v| [f32::from(v) / 32768.0; 2]).collect(),
-            peaks: Vec::new(),
+    #[test]
+    fn vlq_matches_standard_midi_examples() {
+        for (bytes, value) in [
+            (&[0x00][..], 0),
+            (&[0x7f], 127),
+            (&[0x81, 0x00], 128),
+            (&[0x8a, 0xe2, 0x10], 176_400),
+            (&[0xff, 0xff, 0xff, 0x7f], 0x0fff_ffff),
+        ] {
+            let mut read = Reader { bytes, at: 0 };
+            assert_eq!(read.vlq(), Ok(value));
         }
+        let mut read = Reader {
+            bytes: &[0x80, 0x80, 0x80, 0x80, 0x00],
+            at: 0,
+        };
+        assert!(read.vlq().is_err());
     }
 
     #[test]
-    fn splits_pool_at_exact_take_boundaries_from_voyl_peak_phases() {
-        let takes = [noise(60_123, 1), noise(47_389, 2), noise(31_007, 3)];
-        let pcm: Vec<i16> = takes.concat();
-        let wave = wave_of(&pcm);
-        let ranges = split_takes(&wave, &cache_for(&takes));
-        assert_eq!(ranges, vec![0..60_123, 60_123..107_512, 107_512..138_519]);
+    fn lanes_follow_gaps_and_merge_continuous_blocks() {
+        // Pool is fragmented: block 3 continues block 1 in the pool, block 2 sits elsewhere.
+        let blocks = [(0, 500), (900, 100), (500, 400)];
+        let bytes = voyl(
+            &blocks,
+            &[&[(1000, 1), (0, 3), (250, 0), (50, 2)], &[], &[(7, 2)]],
+        );
+        let layout = layout(&bytes, 1000).unwrap();
+        assert_eq!(
+            layout.lanes,
+            vec![
+                vec![
+                    Region {
+                        at: 1000,
+                        frames: 0..900
+                    },
+                    Region {
+                        at: 2200,
+                        frames: 900..1000
+                    },
+                ],
+                vec![],
+                vec![Region {
+                    at: 7,
+                    frames: 900..1000
+                }],
+            ]
+        );
     }
 
     #[test]
-    fn quiet_lead_in_still_closes_previous_take_on_its_partial_peak() {
-        let mut second = vec![0_i16; 1_196];
-        second.extend(noise(40_000, 9));
-        let takes = [noise(50_089, 4), second];
-        let wave = wave_of(&takes.concat());
-        let ranges = split_takes(&wave, &cache_for(&takes));
-        assert_eq!(ranges, vec![0..50_089, 50_089..91_285]);
+    fn malformed_voyl_is_rejected_without_panicking() {
+        let good = voyl(&[(0, 300)], &[&[(5, 1)]]);
+        assert!(layout(&good, 300).is_ok());
+        // Every truncation fails cleanly.
+        for end in 0..good.len() {
+            assert!(layout(&good[..end], 300).is_err(), "prefix {end}");
+        }
+        // Block outside the pool, dangling reference, absurd counts.
+        assert!(layout(&good, 299).is_err());
+        assert!(layout(&voyl(&[(0, 300)], &[&[(0, 2)]]), 300).is_err());
+        assert!(layout(&[0, 0x0b, 0xff, 0xff, 0x7f], 300).is_err());
+        let mut lanes = voyl(&[(0, 300)], &[]);
+        lanes.truncate(lanes.len() - 1);
+        lanes.extend([0xff, 0xff, 0x7f]);
+        assert!(layout(&lanes, 300).is_err());
+        // Overview size inconsistent with the block length.
+        let mut bad = good.clone();
+        bad[4] ^= 1;
+        assert!(layout(&bad, 300).is_err());
     }
 
-    #[test]
-    fn missing_or_foreign_cache_keeps_one_take() {
-        let pcm = noise(30_000, 5);
-        let wave = wave_of(&pcm);
-        assert_eq!(split_takes(&wave, &[]), vec![0..30_000]);
-        assert_eq!(split_takes(&wave, &[7; 4096]), vec![0..30_000]);
-    }
-
-    #[test]
-    fn fft_finds_a_pure_tone_bin() {
-        let n = 1024;
-        let mut re: Vec<f32> = (0..n)
-            .map(|i| (2.0 * std::f32::consts::PI * 37.0 * i as f32 / n as f32).sin())
-            .collect();
-        let mut im = vec![0.0; n];
-        fft(&mut re, &mut im);
-        let peak = (0..n / 2)
-            .max_by(|&a, &b| (re[a].hypot(im[a])).total_cmp(&re[b].hypot(im[b])))
+    fn real_layout(var: &str) -> Option<(u32, Layout)> {
+        let path = std::env::var_os(var)?;
+        let (wave, voyl) = Wave::try_orc_pool_with_cache(std::path::Path::new(&path))
+            .unwrap()
             .unwrap();
-        assert_eq!(peak, 37);
+        Some((wave.rate, layout(&voyl, wave.samples.len() as u32).unwrap()))
     }
 
     #[test]
-    fn take_aligns_to_the_chord_progression_it_was_played_over() {
-        // Four bars of distinct triads at 120 BPM, then a recorded take starting at bar 2.
-        let mut song = Song::new();
-        let chords = [[60, 64, 67], [62, 65, 69], [64, 67, 71], [65, 69, 72]];
-        for (bar, chord) in chords.iter().cycle().take(12).enumerate() {
-            let start = bar as Tick * 1_920;
-            for &key in chord {
-                song.tracks[0].add_note(start, start + 1_900, key, 90);
-            }
+    #[ignore = "requires southrn1.orc in NU_DIGI_ORC_SOUTHERN"]
+    fn southern_guitars_land_on_their_lanes() {
+        let (rate, layout) = real_layout("NU_DIGI_ORC_SOUTHERN").unwrap();
+        assert_eq!(rate, 22_050);
+        let lanes = &layout.lanes;
+        assert_eq!(lanes.len(), 3);
+        assert_eq!(
+            lanes[0],
+            vec![Region {
+                at: 24_576,
+                frames: 0..1_580_090
+            }]
+        );
+        assert_eq!(lanes[1].len(), 3);
+        assert_eq!(lanes[1][0].at, 20_480);
+        assert_eq!(
+            lanes[2],
+            vec![Region {
+                at: 432_445,
+                frames: 2_530_292..3_193_975
+            }]
+        );
+        let (song, status) = Song::open_arrangement(std::path::Path::new(
+            &std::env::var_os("NU_DIGI_ORC_SOUTHERN").unwrap(),
+        ))
+        .unwrap();
+        eprintln!("{status}");
+        for track in song.tracks.iter().filter(|t| t.is_orc_audio_lane()) {
+            assert!(!track.clips.is_empty(), "{} has no clips", track.name());
         }
-        let rate = 22_050_u32;
-        let bar = (2 * rate) as usize;
-        let mut pcm = Vec::new();
-        for chord in chords.iter().cycle().skip(1).take(8) {
-            for i in 0..bar {
-                let t = i as f32 / rate as f32;
-                let v: f32 = chord
-                    .iter()
-                    .map(|&k| {
-                        let hz = 440.0 * 2_f32.powf((k as f32 - 69.0) / 12.0);
-                        (2.0 * std::f32::consts::PI * hz * t).sin()
-                    })
-                    .sum::<f32>()
-                    * 0.2
-                    * (1.0 - i as f32 / bar as f32);
-                pcm.push((v * 32767.0) as i16);
-            }
-        }
-        let wave = wave_of(&pcm);
-        let takes = estimate_starts(&song, &wave, std::slice::from_ref(&(0..pcm.len() as u32)));
-        assert!(takes[0].aligned);
-        let error = takes[0].start_micros as i64 - 2_000_000;
-        assert!(error.abs() <= 60_000, "start {}", takes[0].start_micros);
     }
 
     #[test]
-    #[ignore = "requires a Digital Orchestrator file path in NU_DIGI_ORC_SPLIT_TEST"]
-    fn real_orc_places_each_guitar_take_on_its_lane() {
-        let path = std::env::var_os("NU_DIGI_ORC_SPLIT_TEST").unwrap();
+    #[ignore = "requires demo_x.orc in NU_DIGI_ORC_DEMO"]
+    fn demo_lanes_cover_the_whole_pool_once() {
+        let (_, layout) = real_layout("NU_DIGI_ORC_DEMO").unwrap();
+        assert_eq!(layout.lanes.len(), 4);
+        let mut used: Vec<_> = layout
+            .lanes
+            .iter()
+            .flatten()
+            .map(|region| region.frames.clone())
+            .collect();
+        used.sort_by_key(|range| range.start);
+        assert_eq!(used.first().unwrap().start, 0);
+        assert!(used.windows(2).all(|pair| pair[0].end == pair[1].start));
+        assert_eq!(used.last().unwrap().end, 8_641_869);
+        let path = std::env::var_os("NU_DIGI_ORC_DEMO").unwrap();
         let (song, status) = Song::open_arrangement(std::path::Path::new(&path)).unwrap();
         eprintln!("{status}");
-        for track in &song.tracks {
+        for track in song.tracks.iter().filter(|t| !t.clips.is_empty()) {
             for clip in &track.clips {
                 eprintln!(
-                    "{:<12} start tick {:>6} frames {}..{} gain {} pan {}",
+                    "{:<14} tick {:>7} frames {}..{}",
                     track.name(),
                     clip.start,
                     clip.edit.first,
-                    clip.edit.last,
-                    track.bus.get()[2],
-                    track.bus.get()[3]
+                    clip.edit.last
                 );
             }
         }
-        let lanes: Vec<_> = song
-            .tracks
-            .iter()
-            .filter(|t| t.is_orc_audio_lane())
-            .collect();
-        assert!(lanes.iter().all(|t| t.clips.len() == 1));
     }
 }

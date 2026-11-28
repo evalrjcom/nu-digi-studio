@@ -887,7 +887,7 @@ impl Song {
         {
             match crate::wave::Wave::try_orc_pool_with_cache(path) {
                 Ok(Some((wave, cache))) => {
-                    // Split the pool into takes and put each on its Voyetra audio lane.
+                    // Place the pool's clips on their Voyetra audio lanes as stored in `voyl`.
                     let status = crate::orc::arrange(&mut song, wave, &cache);
                     return Ok((song, status));
                 }

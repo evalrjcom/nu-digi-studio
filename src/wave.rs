@@ -111,8 +111,8 @@ impl Wave {
         Self::decode(path, reader)
     }
 
-    // An ORC's WAVE form is one pool holding every audio take back to back.
-    // `crate::orc` splits it into per-track takes using Voyetra's `voyl` peak cache.
+    // An ORC's WAVE form is one pool holding all recorded audio in blocks.
+    // `crate::orc` places those blocks on their tracks using Voyetra's `voyl` chunk.
     pub fn open_orc_pool(path: &Path) -> Result<Arc<Self>> {
         Self::try_orc_pool(path)?.ok_or_else(|| "This ORC has no embedded WAVE form.".into())
     }

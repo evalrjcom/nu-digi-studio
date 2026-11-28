@@ -2253,28 +2253,36 @@ fn apply(
                     .to_string_lossy()
                     .into_owned();
                 if pool {
-                    // One track per recovered take, each a trimmed view of the shared pool.
-                    let (wave, cache) = wave::Wave::try_orc_pool_with_cache(&path)
+                    // One track per Voyetra audio lane, keeping the lane's timing from the playhead.
+                    let (wave, voyl) = wave::Wave::try_orc_pool_with_cache(&path)
                         .map_err(|err| format!("{}: {err}", path.display()))?
                         .ok_or_else(|| format!("{}: no embedded WAVE form.", path.display()))?;
-                    let takes = orc::split_takes(&wave, &cache);
-                    let count = takes.len();
-                    for (number, frames) in takes.into_iter().enumerate() {
+                    let clock = model.song.tempo_clock();
+                    let duration = model.song.timeline().duration;
+                    let origin = tick_time(&clock, model.playhead, duration);
+                    let lanes = match orc::layout(&voyl, wave.samples.len() as u32) {
+                        Ok(layout) => layout.lanes,
+                        Err(_) => vec![vec![orc::Region {
+                            at: 0,
+                            frames: 0..wave.samples.len() as u32,
+                        }]],
+                    };
+                    let lanes: Vec<_> = lanes.into_iter().filter(|l| !l.is_empty()).collect();
+                    let count = lanes.len();
+                    for (number, regions) in lanes.into_iter().enumerate() {
                         let mut track = song::Track::default();
                         track.rename(&if count == 1 {
                             name.clone()
                         } else {
-                            format!("{name} take {}", number + 1)
+                            format!("{name} lane {}", number + 1)
                         });
-                        track.clips.push(wave::Clip {
-                            start: model.playhead,
-                            edit: wave::ClipEdit {
-                                first: frames.start,
-                                last: frames.end,
-                                ..wave::ClipEdit::full(&wave)
-                            },
-                            wave: wave.clone(),
-                        });
+                        for region in regions {
+                            let micros =
+                                origin.saturating_add(orc::frame_micros(region.at, wave.rate));
+                            track
+                                .clips
+                                .push(orc::clip(&wave, region.frames, clock(micros)));
+                        }
                         tracks.push(track);
                     }
                     continue;
@@ -2303,7 +2311,7 @@ fn apply(
             model.track_view = true;
             model.mixer = false;
             ui.status.set_label(if pool {
-                "ORC audio takes imported at the playhead, one track per take. Arrange them in Track View."
+                "ORC audio imported at the playhead, one track per Digital Orchestrator audio lane."
             } else {
                 "WAV tracks imported at the playhead."
             });

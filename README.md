@@ -1,4 +1,4 @@
-# Nu-Digi-Studio 0.9.4
+# Nu-Digi-Studio 0.9.5
 
 Nu-Digi-Studio is a lightweight desktop MIDI and audio studio in Rust and FLTK. Arrange MIDI and WAV clips, audition instruments on a virtual piano, and export a stereo mix. You can also route the arrangement to an external MIDI device.
 
@@ -49,11 +49,9 @@ For longer songs, set **First beat** to move horizontally and **Top key** to cha
 
 **File → Open** accepts standard MIDI (`.mid`, `.midi`), RIFF MIDI (`.rmi`), and Voyetra Digital Orchestrator (`.orc`) with an embedded RIFF MIDI sequence. The importer uses MIDI program changes on each track's note channel, including setup on a separate track. Use a GM SoundFont for General MIDI sounds. Voyetra track patch metadata is restored as standard GM program changes when the track has no explicit startup program.
 
-When an ORC contains an embedded WAVE form, **File → Open** splits its audio pool into the individual recorded takes and places each take on its designated audio track (the empty tracks Digital Orchestrator marks as audio lanes, such as *Clean Gtr*, *Dirt Gtr*, and *Lead Gtr*), in order. Take boundaries come from the pool's waveform-overview chunk and are sample-exact. Extra takes get their own **ORC take N** tracks. Each lane's ORC volume and pan carry over to the track mixer.
+When an ORC contains an embedded WAVE form, **File → Open** places its audio exactly where Digital Orchestrator played it. The private `voyl` chunk divides the audio pool into blocks and stores, for each audio track, the sequence of silences and blocks from the start of the song. The importer reads that table and puts each clip on its designated audio track, such as *Clean Gtr*, *Dirt Gtr*, and *Lead Gtr*, at its recorded time to the sample. Blocks that continue one recording become one clip, so a part with gaps appears as several clips on the same track. If the file has more audio lanes than audio tracks, the extra lanes get **ORC audio lane N** tracks. Each lane's ORC volume and pan carry over to the track mixer. If the placement table cannot be read, the whole pool is put on one **ORC audio pool** track at the start and the status line says so. Clips are trimmed views of the shared pool, so no audio is copied.
 
-Digital Orchestrator does not store take start times in a form the importer can read, so each take's position is estimated by matching its harmony and note onsets against the MIDI parts. The status line reports how many takes were aligned confidently. Takes that cannot be aligned start with the music; drag them in Track View or double-click a clip to type an exact start tick. Clips are trimmed views of the shared pool, so no audio is copied.
-
-**File → Import ORC Audio Pool** adds the takes of an ORC to an existing project at the playhead, one track per take. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
+**File → Import ORC Audio Pool** adds an ORC's audio to an existing project at the playhead, one track per audio lane, keeping the clips' relative timing. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
 
 ## Sound Blaster and MIDI routing
 
