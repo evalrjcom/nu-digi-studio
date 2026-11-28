@@ -22,6 +22,10 @@ During playback and recording, the amber vertical line marks the current musical
 | Ctrl+K | Open the virtual piano. |
 | Ctrl+Z / Ctrl+Y | Undo or redo. |
 
+## Export track stems
+
+Choose **File → Export track stems** and select a destination folder. The app creates a fresh subfolder with one numbered stereo WAV per audible MIDI or WAV track, including enabled accompaniment. All files begin at the song start and have the same sample count. WAV edits, track gain, pan, EQ, and track effects are included. Master processing stays in the separate **Export WAV** mixdown. MIDI stems use the loaded SoundFont. WAV-only projects can export without one.
+
 ## Track mixer
 
 Choose **Track mixer** in the view selector. Each strip shows the track name, MIDI channel and program. Drag the vertical volume fader or horizontal pan slider, and click Mute or Solo while playing. Scroll over the mixer to reach additional tracks. Volume and pan use standard MIDI values from 0 to 127, with pan centered at 64. SoundFont instrument tracks have independent volume, pan, bank, and program even when their MIDI channels match. External MIDI devices share these settings per channel.

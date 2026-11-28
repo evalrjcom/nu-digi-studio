@@ -162,6 +162,11 @@ fn has_note_packets(timeline: &Timeline) -> bool {
         .any(|packet| packet.bytes[0] & 0xf0 == 0x90 && packet.bytes[2] > 0)
 }
 
+fn is_track_local(status: u8, controller: u8) -> bool {
+    matches!(status & 0xf0, 0x80 | 0x90 | 0xc0)
+        || (status & 0xf0 == 0xb0 && matches!(controller, 0 | 7 | 10 | 32))
+}
+
 impl Renderer {
     fn new(
         font: Option<&Arc<SoundFont>>,
@@ -236,8 +241,7 @@ impl Renderer {
         let target = stems.binary_search_by_key(&p.track, |stem| stem.track).ok();
         // Notes and mixer parameters on an instrument track belong to its stem.
         // Controller-only tracks still provide shared channel settings for imported MIDI.
-        let local =
-            matches!(kind, 0x80 | 0x90 | 0xc0) || (kind == 0xb0 && matches!(a, 0 | 7 | 10 | 32));
+        let local = is_track_local(p.bytes[0], p.bytes[1]);
         if let Some(index) = target.filter(|_| local) {
             stems[index]
                 .synth
@@ -645,11 +649,121 @@ pub fn export_wav(
     timeline: Timeline,
     levels: Arc<crate::effects::Levels>,
 ) -> Result<()> {
+    let renderer = Renderer::new(font, timeline, 44_100, false, levels)?;
+    let frames = renderer.end_frame;
+    write_wav(path, renderer, frames)
+}
+
+pub fn export_stems(
+    directory: &Path,
+    font: Option<&Arc<SoundFont>>,
+    timeline: Timeline,
+    names: &[String],
+) -> Result<(std::path::PathBuf, usize)> {
     let rate = 44_100;
-    let mut renderer = Renderer::new(font, timeline, rate, false, levels)?;
-    if renderer.end_frame > u64::from((u32::MAX - 64) / 4) {
+    let mut midi = std::collections::BTreeSet::new();
+    for packet in &timeline.packets {
+        if packet.bytes[0] & 0xf0 == 0x90 && packet.bytes[2] > 0 {
+            midi.insert(packet.track);
+        }
+    }
+    if font.is_none() && !midi.is_empty() {
+        return Err("Load an SF2 SoundFont to export MIDI stems.".into());
+    }
+    let mut tracks = midi.clone();
+    tracks.extend(timeline.clips.iter().map(|clip| clip.track));
+    if tracks.is_empty() {
+        return Err("There are no audible MIDI notes or audio clips to export.".into());
+    }
+    let common_frames = render_end(
+        frames(timeline.duration, rate).max(1),
+        rate,
+        false,
+        tracks
+            .iter()
+            .any(|&track| timeline.buses[track].effects() != [0; 3]),
+        !midi.is_empty(),
+    );
+
+    // A fresh directory avoids overwrites, and TempDir cleans up failed batches.
+    let output = tempfile::Builder::new()
+        .prefix("Stems-")
+        .tempdir_in(directory)?;
+    for &track in &tracks {
+        let instrument = midi.contains(&track);
+        let clips: Vec<_> = timeline
+            .clips
+            .iter()
+            .filter(|clip| clip.track == track)
+            .cloned()
+            .collect();
+        let isolated = Timeline {
+            audio_tracks: if clips.is_empty() {
+                vec![]
+            } else {
+                vec![track]
+            },
+            clips,
+            instrument_tracks: if instrument { vec![track] } else { vec![] },
+            buses: timeline.buses.clone(),
+            // Follow the mix renderer's routing. Controller-only tracks can set
+            // programs and controllers globally, while notes never cross stems.
+            packets: if instrument {
+                timeline
+                    .packets
+                    .iter()
+                    .filter(|packet| {
+                        let [status, controller, _] = packet.bytes;
+                        packet.track == track
+                            || (!matches!(status & 0xf0, 0x80 | 0x90)
+                                && (timeline
+                                    .instrument_tracks
+                                    .binary_search(&packet.track)
+                                    .is_err()
+                                    || !is_track_local(status, controller)))
+                    })
+                    .copied()
+                    .collect()
+            } else {
+                vec![]
+            },
+            duration: timeline.duration,
+        };
+        let fallback = track
+            .checked_sub(names.len())
+            .and_then(|index| crate::accompaniment::ROLES.get(index))
+            .map_or("Track", |(name, _)| *name);
+        let name = names.get(track).map_or(fallback, String::as_str);
+        let safe: String = name
+            .chars()
+            .take(64)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe = safe.trim_matches('_');
+        let path = output.path().join(format!(
+            "{:02}-{}.wav",
+            track + 1,
+            if safe.is_empty() { "Track" } else { safe }
+        ));
+        // Individual tracks keep their insert processing. Master FX and gain
+        // stay out of the files so the receiving mix applies them only once.
+        let renderer = Renderer::new(font, isolated, rate, false, Arc::default())?;
+        write_wav(&path, renderer, common_frames)?;
+    }
+    Ok((output.keep(), tracks.len()))
+}
+
+fn write_wav(path: &Path, mut renderer: Renderer, total_frames: u64) -> Result<()> {
+    if total_frames > u64::from((u32::MAX - 64) / 4) {
         return Err("The arrangement is too long for a stereo 16-bit WAV file.".into());
     }
+    let rate = renderer.rate;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -666,8 +780,10 @@ pub fn export_wav(
     )?;
     let mut left = [0.0; 512];
     let mut right = [0.0; 512];
-    while renderer.frame < renderer.end_frame {
-        let count = (renderer.end_frame - renderer.frame).min(left.len() as u64) as usize;
+    let mut remaining = total_frames;
+    while remaining > 0 {
+        let count = remaining.min(left.len() as u64) as usize;
+        remaining -= count as u64;
         renderer.render(&mut left[..count], &mut right[..count]);
         for (&l, &r) in left[..count].iter().zip(&right) {
             output.write_sample((l.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16)?;
@@ -683,6 +799,54 @@ pub fn export_wav(
 mod mix_tests {
     use super::*;
     use crate::{effects::Levels, song::Song};
+
+    #[test]
+    fn exports_aligned_wav_tracks_without_a_soundfont() {
+        use crate::wave::{Clip, Wave};
+        let mut song = Song::new();
+        song.add_track();
+        song.add_track();
+        let wave = Arc::new(Wave {
+            path: "fixture.wav".into(),
+            rate: 44_100,
+            samples: vec![[0.2, 0.2]; 441],
+            peaks: vec![0.2],
+        });
+        song.tracks[0].clips.push(Clip::new(0, wave.clone()));
+        song.tracks[1].clips.push(Clip::new(480, wave.clone()));
+        song.tracks[2].clips.push(Clip::new(0, wave));
+        song.tracks[2].mute = true;
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["same/name".into(), "same/name".into(), "muted".into()];
+        let (folder, count) = export_stems(dir.path(), None, song.timeline(), &names).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        let samples = |name: &str| {
+            let mut wav = hound::WavReader::open(folder.join(name)).unwrap();
+            assert_eq!(wav.spec().channels, 2);
+            assert_eq!(wav.spec().sample_rate, 44_100);
+            wav.samples::<i16>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let first = samples("01-same_name.wav");
+        let later = samples("02-same_name.wav");
+        let middle = 22_050 * 2;
+        assert_eq!(first.len(), later.len());
+        assert!(first[..middle].iter().any(|&x| x != 0));
+        assert!(first[middle..].iter().all(|&x| x == 0));
+        assert!(later[..middle].iter().all(|&x| x == 0));
+        assert!(later[middle..].iter().any(|&x| x != 0));
+        let (second, _) = export_stems(dir.path(), None, song.timeline(), &names).unwrap();
+        assert_ne!(second, folder);
+    }
+
+    #[test]
+    fn midi_export_without_a_soundfont_leaves_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(export_stems(dir.path(), None, Song::demo().timeline(), &[]).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn tail_matches_playback_and_export() {

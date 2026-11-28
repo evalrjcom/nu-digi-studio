@@ -17,6 +17,7 @@ pub struct Clip {
     pub edit: ClipEdit,
 }
 
+#[derive(Clone)]
 pub struct PlaybackClip {
     pub track: usize,
     pub micros: i128,
