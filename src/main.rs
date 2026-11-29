@@ -808,14 +808,7 @@ impl Ui {
             }
         });
         piano_track.hide();
-        button(
-            16,
-            633,
-            100,
-            "Presets…",
-            tx,
-            Action::BrowsePresets,
-        );
+        button(16, 633, 100, "Presets…", tx, Action::BrowsePresets);
         menu.add(
             "Playback/Play or pause",
             Shortcut::None,
