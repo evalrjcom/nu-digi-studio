@@ -55,9 +55,20 @@ jobs:
         # which expands to the invalid "MultiThreadedRelease". The static CRT is "MultiThreaded".
         run: |
           cargo fetch --locked
-          lists=$(cargo metadata --locked --format-version 1 | python -c "import json,sys,os; m=json.load(sys.stdin); print(next(os.path.join(os.path.dirname(p['manifest_path']),'cfltk','CMakeLists.txt') for p in m['packages'] if p['name']=='fltk-sys'))")
-          sed -i 's/"MultiThreaded\$<\$<CONFIG:Release>:Release>"/"MultiThreaded"/' "$lists"
-          grep -q 'CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")' "$lists" || { echo "::error::fltk-sys CMake workaround did not apply"; exit 1; }
+          cargo metadata --locked --format-version 1 > metadata.json
+          python - <<'PY'
+          import json, pathlib
+          meta = json.load(open("metadata.json"))
+          package = next(p for p in meta["packages"] if p["name"] == "fltk-sys")
+          lists = pathlib.Path(package["manifest_path"]).parent / "cfltk" / "CMakeLists.txt"
+          text = lists.read_text()
+          bad = 'MultiThreaded$<$<CONFIG:Release>:Release>'
+          if bad in text:
+              lists.write_text(text.replace(bad, "MultiThreaded"))
+          assert 'CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")' in lists.read_text(), lists
+          print("Patched", lists)
+          PY
+          rm metadata.json
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
