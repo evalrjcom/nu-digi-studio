@@ -82,7 +82,8 @@ fn render(clip: &Clip, limit: u64, pool: &mut Vec<i16>) -> Result<()> {
     if frames > VLQ_MAX.saturating_sub(pool.len() as u64) {
         return Err("The audio is too long for the ORC format (about 100 minutes).".into());
     }
-    pool.try_reserve(frames as usize)?;
+    pool.try_reserve(frames as usize)
+        .map_err(|err| format!("Could not allocate ORC audio pool: {err}"))?;
     for n in 0..frames {
         let position = n as f64 * step;
         let index = first as usize + position as usize;

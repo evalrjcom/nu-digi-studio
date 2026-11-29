@@ -919,9 +919,10 @@ impl Ui {
                 Event::Push => {
                     drag = None;
                     dragged = false;
+                    let hit_point = point();
                     note_preview.borrow_mut().clear();
                     frame.redraw();
-                    let Some(point) = point() else { return false };
+                    let Some(point) = hit_point else { return false };
                     let _ = frame.take_focus();
                     if app::event_mouse_button() == MouseButton::Right {
                         tx.send(Action::Grid(point, true));
@@ -4531,28 +4532,6 @@ fn moved_notes(model: &Model, from: GridPoint, to: GridPoint) -> song::Result<Ve
     Ok(moved)
 }
 
-#[cfg(test)]
-mod piano_drag_tests {
-    use super::*;
-
-    #[test]
-    fn note_edges_snap_and_preserve_the_opposite_end() {
-        let mut track = song::Track::default();
-        let note = track.add_note(120, 480, 64, 90);
-        let from = GridPoint { tick: 120, key: 64 };
-        let to = GridPoint { tick: 241, key: 68 };
-        let left = resized_note(note, true, from, to, 120);
-        assert_eq!((left.start, left.end, left.key), (240, 480, 64));
-        let right = resized_note(note, false, from, to, 120);
-        assert_eq!((right.start, right.end), (120, 600));
-        let far = GridPoint { tick: 900, key: 64 };
-        assert_eq!(resized_note(note, true, from, far, 120).start, 479);
-        let beginning = GridPoint { tick: 0, key: 64 };
-        assert_eq!(resized_note(note, true, far, beginning, 120).start, 0);
-        assert_eq!(resized_note(note, false, far, beginning, 120).end, 121);
-    }
-}
-
 fn change_selection(model: &mut Model, changed: Vec<Note>) -> song::Result<()> {
     if changed
         .iter()
@@ -4989,5 +4968,27 @@ fn run_command(arguments: &[OsString]) -> song::Result<()> {
             audio::export_wav(output, font.as_ref(), timeline, Arc::default())
         }
         _ => Err("Invalid command. Run with --help for usage.".into()),
+    }
+}
+
+#[cfg(test)]
+mod piano_drag_tests {
+    use super::*;
+
+    #[test]
+    fn note_edges_snap_and_preserve_the_opposite_end() {
+        let mut track = song::Track::default();
+        let note = track.add_note(120, 480, 64, 90);
+        let from = GridPoint { tick: 120, key: 64 };
+        let to = GridPoint { tick: 241, key: 68 };
+        let left = resized_note(note, true, from, to, 120);
+        assert_eq!((left.start, left.end, left.key), (240, 480, 64));
+        let right = resized_note(note, false, from, to, 120);
+        assert_eq!((right.start, right.end), (120, 600));
+        let far = GridPoint { tick: 900, key: 64 };
+        assert_eq!(resized_note(note, true, from, far, 120).start, 479);
+        let beginning = GridPoint { tick: 0, key: 64 };
+        assert_eq!(resized_note(note, true, far, beginning, 120).start, 0);
+        assert_eq!(resized_note(note, false, far, beginning, 120).end, 121);
     }
 }
