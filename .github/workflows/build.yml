@@ -22,10 +22,18 @@ jobs:
           - runner: windows-2022
             platform: windows-x64
             binary: nu-digi-studio.exe
+          # MSVC with the C runtime linked in: runs without the VC++ Redistributable.
+          - runner: windows-2022
+            platform: windows-x64-msvc-static
+            binary: nu-digi-studio.exe
+            rustflags: -C target-feature=+crt-static
           - runner: macos-15
             platform: macos-arm64
             binary: nu-digi-studio
     runs-on: ${{ matrix.runner }}
+    env:
+      # Empty for the default builds; the cmake crate builds FLTK with /MT under crt-static.
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build dependencies
@@ -44,6 +52,15 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Verify the static build needs no MSVC runtime DLLs
+        if: matrix.rustflags != ''
+        shell: bash
+        run: |
+          if grep -aiqE 'vcruntime[0-9]*\.dll|msvcp[0-9]*\.dll|api-ms-win-crt-' "target/release/${{ matrix.binary }}"; then
+            echo "::error::The static build still imports the MSVC runtime."
+            exit 1
+          fi
+          echo "No VC++ runtime DLL imports found."
       - name: Package executable and README
         shell: bash
         run: |

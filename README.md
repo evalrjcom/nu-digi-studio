@@ -67,7 +67,7 @@ SF2 banks are loaded into the internal software synthesizer. To use an onboard h
 
 ## Builds
 
-GitHub Actions builds Windows x64, Linux x64, and macOS arm64 binaries. Download the artifact for your platform from a passing **Build composer** run and extract the archive inside it. Linux and macOS archives preserve the executable permission. The macOS binary is unsigned and runs from a terminal.
+GitHub Actions builds Windows x64, Linux x64, and macOS arm64 binaries. Windows gets two MSVC builds: **windows-x64** needs the Microsoft Visual C++ Redistributable, which most PCs already have, and **windows-x64-msvc-static** has the C runtime built in, so it runs on a clean install. Download the artifact for your platform from a passing **Build composer** run and extract the archive inside it. Linux and macOS archives preserve the executable permission. The macOS binary is unsigned and runs from a terminal.
 
 To build locally, install current stable Rust, CMake 3.28 or later, and a C++ compiler. Use Visual Studio Build Tools with Desktop development with C++ on Windows or Xcode Command Line Tools on macOS. On Debian or Ubuntu, install:
 
