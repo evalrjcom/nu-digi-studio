@@ -990,6 +990,38 @@ impl Song {
         Ok((song, "MIDI opened.".into()))
     }
 
+    pub fn into_import_tracks(self, ppq: u16) -> Result<Vec<Track>> {
+        let scale = |tick: Tick| -> Result<Tick> {
+            let source = u128::from(self.ppq);
+            Ok(Tick::try_from((u128::from(tick) * u128::from(ppq) + source / 2) / source)?)
+        };
+        let mut tracks = self.tracks;
+        for track in &mut tracks {
+            let notes = track.notes();
+            for (tick, _) in &mut track.events {
+                *tick = scale(*tick)?;
+            }
+            track.end = scale(track.end)?;
+            for note in notes {
+                let start = track.events[note.on].0;
+                track.events[note.off].0 = track.events[note.off].0.max(start.saturating_add(1));
+            }
+            // Imported tracks use the destination project's tempo, meter and key.
+            track.events.retain(|(_, event)| {
+                !matches!(
+                    event,
+                    Event::Meta(
+                        MetaMessage::Tempo(_)
+                            | MetaMessage::TimeSignature(..)
+                            | MetaMessage::KeySignature(..)
+                    )
+                )
+            });
+        }
+        tracks.retain(Track::has_midi);
+        Ok(tracks)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let smf = Smf::parse(bytes)?;
         if smf.header.format == Format::Sequential {
@@ -1358,6 +1390,26 @@ fn riff_midi(bytes: &[u8]) -> io::Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midi_import_rescales_each_track_and_keeps_short_notes() -> Result<()> {
+        let mut source = Song::demo();
+        source.ppq = 480;
+        let mut lead = Track::default();
+        lead.add_note(480, 960, 60, 90);
+        lead.events.push((0, Event::Meta(MetaMessage::Tempo(600_000.into()))));
+        let mut bass = Track::default();
+        bass.add_note(0, 1, 36, 95);
+        source.tracks = vec![Track::default(), lead, bass];
+        let tracks = source.into_import_tracks(96)?;
+        assert_eq!(tracks.len(), 2);
+        let lead = tracks[0].notes()[0];
+        let bass = tracks[1].notes()[0];
+        assert_eq!((lead.start, lead.end), (96, 192));
+        assert_eq!((bass.start, bass.end), (0, 1));
+        assert_eq!(tracks[0].events.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn external_midi_audio_companion_keeps_only_pcm_and_transport() {

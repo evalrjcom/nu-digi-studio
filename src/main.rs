@@ -103,6 +103,7 @@ enum Action {
     Export,
     ExportMidi,
     ExportOrc,
+    ImportMidi,
     ImportWave,
     ImportOrcPool,
     RepeatWave,
@@ -501,6 +502,7 @@ impl Ui {
             ("File/Save Project", Some('s'), Action::Save),
             ("File/Save Project As…", None, Action::SaveAs),
             ("File/Save Project with Media…", None, Action::SaveWithMedia),
+            ("File/Import MIDI into Tracks…", None, Action::ImportMidi),
             ("File/Import WAV…", None, Action::ImportWave),
             ("File/Add Audio from ORC…", None, Action::ImportOrcPool),
             ("File/Export MIDI…", None, Action::ExportMidi),
@@ -797,8 +799,13 @@ impl Ui {
         let font = flat_label(793, 682, 228, 29, "Choose an SF2 file", 12, SUBTLE);
 
         flat_label(16, 85, 37, 25, "View", 13, SUBTLE);
-        let add_track = button(232, 83, 68, "+ Track", tx, Action::AddTrack);
+        let mut add_track = button(232, 83, 68, "+ Add", tx, Action::AddTrack);
         let mut remove_track = button(306, 83, 32, "−", tx, Action::RemoveTrack);
+        add_track.set_frame(FrameType::FlatBox);
+        add_track.set_color(Color::from_rgb(41, 81, 77));
+        add_track.set_tooltip("Add a MIDI track");
+        remove_track.set_frame(FrameType::FlatBox);
+        remove_track.set_color(PANEL);
         remove_track.set_tooltip("Remove selected track");
         let mut piano_track = Choice::new(232, 83, 106, 29, None);
         piano_track.set_tooltip("Choose the track to edit in the piano roll");
@@ -864,9 +871,11 @@ impl Ui {
         let mut grid = Frame::new(16, 350, WIDTH - 32, 272, None);
         grid.set_frame(FrameType::FlatBox);
         let data = Rc::clone(model);
+        let note_preview = Rc::new(RefCell::new(Vec::new()));
+        let drawn_notes = Rc::clone(&note_preview);
         grid.draw(move |f| {
             if let Ok(m) = data.try_borrow() {
-                draw_grid(f, &m);
+                draw_grid(f, &m, &drawn_notes.borrow());
                 track_view::draw_playhead(f, &m, roll_gutter(&m));
             }
         });
@@ -910,6 +919,8 @@ impl Ui {
                 Event::Push => {
                     drag = None;
                     dragged = false;
+                    note_preview.borrow_mut().clear();
+                    frame.redraw();
                     let Some(point) = point() else { return false };
                     let _ = frame.take_focus();
                     if app::event_mouse_button() == MouseButton::Right {
@@ -926,24 +937,47 @@ impl Ui {
                             let hit = handle_model
                                 .try_borrow()
                                 .is_ok_and(|model| model.hit(point).is_some());
-                            let select = modifiers.contains(Shortcut::Shift) || (!pencil && !hit);
                             let resize = if modifiers.contains(Shortcut::Shift) {
                                 None
                             } else {
                                 edge(frame, point)
                             };
+                            let select = modifiers.contains(Shortcut::Shift)
+                                || (!pencil && !hit && resize.is_none());
                             drag = Some((point, select, pencil, resize));
                         }
                     }
                     true
                 }
                 Event::Drag => {
-                    dragged |= drag.is_some();
-                    drag.is_some()
+                    let Some((start, select, _, resize)) = drag else {
+                        return false;
+                    };
+                    dragged = true;
+                    if let Ok(model) = handle_model.try_borrow() {
+                        let next = drag_point(frame, &model).map_or_else(Vec::new, |end| {
+                            if let Some((note, left)) = resize {
+                                vec![resized_note(note, left, start, end, model.step)]
+                            } else if !select {
+                                moved_notes(&model, start, end).unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        });
+                        *note_preview.borrow_mut() = next;
+                    }
+                    frame.redraw();
+                    true
                 }
                 Event::Released => {
+                    note_preview.borrow_mut().clear();
+                    frame.redraw();
                     if let Some((start, select, pencil, resize)) = drag.take() {
-                        if let Some(end) = point() {
+                        let end = handle_model
+                            .try_borrow()
+                            .ok()
+                            .and_then(|model| drag_point(frame, &model));
+                        if let Some(end) = end {
                             if let Some((note, left)) = resize.filter(|_| dragged) {
                                 tx.send(Action::ResizeNote(note, left, start, end));
                             } else if select {
@@ -1954,7 +1988,23 @@ fn note_edge(grid: &Frame, model: &Model, point: GridPoint, x: i32) -> Option<(N
     })
 }
 
-fn draw_grid(grid: &Frame, model: &Model) {
+fn drag_point(frame: &Frame, model: &Model) -> Option<GridPoint> {
+    let left = frame.x() + roll_gutter(model);
+    let top = frame.y() + RULER;
+    let right = frame.x() + frame.w() - 1;
+    let bottom = frame.y() + frame.h() - 1;
+    if left > right || top > bottom {
+        return None;
+    }
+    grid_point(
+        frame,
+        model,
+        app::event_x().clamp(left, right),
+        app::event_y().clamp(top, bottom),
+    )
+}
+
+fn draw_grid(grid: &Frame, model: &Model, preview: &[Note]) {
     let (x, y, w, h) = (grid.x(), grid.y(), grid.w(), grid.h());
     let width = w - roll_gutter(model);
     let height = h - RULER;
@@ -2053,7 +2103,13 @@ fn draw_grid(grid: &Frame, model: &Model) {
         .enumerate()
         .filter(|(index, _)| model.ghost_notes && *index != model.track)
         .flat_map(|(_, notes)| notes.iter().map(|note| (note, true)));
-    for (note, ghost) in ghosts.chain(model.notes.iter().map(|note| (note, false))) {
+    let notes = model
+        .notes
+        .iter()
+        .filter(|note| !preview.iter().any(|changed| changed.on == note.on))
+        .chain(preview)
+        .map(|note| (note, false));
+    for (note, ghost) in ghosts.chain(notes) {
         if note.key > model.high_key || model.high_key - note.key >= ROWS as u8 {
             continue;
         }
@@ -2073,7 +2129,10 @@ fn draw_grid(grid: &Frame, model: &Model) {
         let bottom = y + RULER + (row + 1) * height / ROWS;
         let color = if ghost {
             Color::from_rgb(91, 105, 127)
-        } else if model.selected.as_ref() == Some(note) || model.note_group.contains(&note.on) {
+        } else if preview.contains(note)
+            || model.selected.as_ref() == Some(note)
+            || model.note_group.contains(&note.on)
+        {
             Color::from_rgb(255, 204, 111)
         } else {
             ACCENT
@@ -2593,6 +2652,38 @@ fn apply(
                     f64::from(summary.pool_frames) / f64::from(orc_export::POOL_RATE)
                 ));
             }
+        }
+        Action::ImportMidi => {
+            let mut chooser =
+                dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseMultiFile);
+            chooser.set_title("Import MIDI into Tracks");
+            chooser.set_filter("MIDI files\t*.{mid,midi,rmi}");
+            if !matches!(chooser.try_show()?, dialog::FileDialogAction::Success) {
+                return Ok(true);
+            }
+            let mut tracks = Vec::new();
+            for path in chooser.filenames() {
+                let song = Song::open(&path)
+                    .map_err(|error| format!("Could not import {}: {error}", path.display()))?;
+                tracks.extend(song.into_import_tracks(model.song.ppq)?);
+            }
+            if tracks.is_empty() {
+                return Err("The selected files contain no MIDI tracks.".into());
+            }
+            if model.song.tracks.len() + tracks.len() > u16::MAX as usize {
+                return Err("This import exceeds the MIDI track limit.".into());
+            }
+            let count = tracks.len();
+            model.checkpoint();
+            model.track = model.song.tracks.len();
+            model.song.tracks.extend(tracks);
+            model.selected = None;
+            model.note_group.clear();
+            model.track_view = true;
+            model.mixer = false;
+            model.track_scroll = model.track;
+            model.fit_pitch();
+            ui.status.set_label(&format!("Imported {count} MIDI tracks at project start."));
         }
         Action::ImportWave | Action::ImportOrcPool => {
             let pool = matches!(action, Action::ImportOrcPool);
@@ -4086,7 +4177,7 @@ fn apply(
                     "{} {} {} {}",
                     note.start,
                     note.key,
-                    note.end - note.start,
+                    note.end.saturating_sub(note.start).max(1),
                     note.velocity
                 );
                 if let Some(input) =
@@ -4286,57 +4377,17 @@ fn apply(
         }
         Action::ResizeNote(note, left, from, to) => {
             if from.tick != to.tick && model.notes.contains(&note) {
-                let edge = if left { note.start } else { note.end };
-                let target = edge.saturating_add_signed(to.tick as i64 - from.tick as i64);
-                let target = target.saturating_add(model.step / 2) / model.step * model.step;
-                let changed = if left {
-                    Note {
-                        start: target.min(note.end.saturating_sub(1)),
-                        ..note
-                    }
-                } else {
-                    Note {
-                        end: target.max(note.start.saturating_add(1)),
-                        ..note
-                    }
-                };
-                update_note(model, note, changed)?;
+                update_note(model, note, resized_note(note, left, from, to, model.step))?;
                 model.note_group.clear();
             }
         }
         Action::MoveNote(from, to) => {
+            let moved = moved_notes(model, from, to)?;
             if let Some(anchor) = model.hit(from) {
-                let notes = if model.note_group.contains(&anchor.on) {
-                    selected_notes(model)
-                } else {
+                if !model.note_group.contains(&anchor.on) {
                     model.note_group.clear();
                     model.selected = Some(anchor);
-                    vec![anchor]
-                };
-                let target = anchor
-                    .start
-                    .saturating_add_signed(to.tick as i64 - from.tick as i64);
-                let target = if from.tick == to.tick {
-                    anchor.start
-                } else {
-                    target.saturating_add(model.step / 2) / model.step * model.step
-                };
-                let delta = i128::from(target) - i128::from(anchor.start);
-                let pitch = i16::from(to.key) - i16::from(from.key);
-                let moved = notes
-                    .into_iter()
-                    .map(|note| {
-                        let start = Tick::try_from(i128::from(note.start) + delta)?;
-                        let end = Tick::try_from(i128::from(note.end) + delta)?;
-                        let key = u8::try_from(i16::from(note.key) + pitch)?;
-                        Ok(Note {
-                            start,
-                            end,
-                            key,
-                            ..note
-                        })
-                    })
-                    .collect::<Result<Vec<_>, std::num::TryFromIntError>>()?;
+                }
                 change_selection(model, moved)?;
             }
         }
@@ -4425,6 +4476,89 @@ fn selected_notes(model: &Model) -> Vec<Note> {
 
 fn notes_overlap(a: &Note, b: &Note) -> bool {
     a.channel == b.channel && a.key == b.key && a.start < b.end && b.start < a.end
+}
+
+// Preview and commit both use the same snapping and bounds.
+fn dragged_tick(tick: Tick, from: GridPoint, to: GridPoint, step: Tick) -> Tick {
+    if from.tick == to.tick {
+        return tick;
+    }
+    let target = (i128::from(tick) + i128::from(to.tick) - i128::from(from.tick))
+        .clamp(0, i128::from(Tick::MAX)) as Tick;
+    target.saturating_add(step / 2) / step * step
+}
+
+fn resized_note(note: Note, left: bool, from: GridPoint, to: GridPoint, step: Tick) -> Note {
+    if left {
+        Note {
+            start: dragged_tick(note.start, from, to, step).min(note.end.saturating_sub(1)),
+            ..note
+        }
+    } else {
+        Note {
+            end: dragged_tick(note.end, from, to, step).max(note.start.saturating_add(1)),
+            ..note
+        }
+    }
+}
+
+fn moved_notes(model: &Model, from: GridPoint, to: GridPoint) -> song::Result<Vec<Note>> {
+    let Some(anchor) = model.hit(from) else {
+        return Ok(Vec::new());
+    };
+    let notes = if model.note_group.contains(&anchor.on) {
+        selected_notes(model)
+    } else {
+        vec![anchor]
+    };
+    let delta = i128::from(dragged_tick(anchor.start, from, to, model.step))
+        - i128::from(anchor.start);
+    let pitch = i16::from(to.key) - i16::from(from.key);
+    let mut moved = Vec::with_capacity(notes.len());
+    for note in notes {
+        let key = u8::try_from(i16::from(note.key) + pitch)?;
+        if key > 127 {
+            return Err("Notes must stay within MIDI keys 0–127.".into());
+        }
+        moved.push(Note {
+            start: Tick::try_from(i128::from(note.start) + delta)?,
+            end: Tick::try_from(i128::from(note.end) + delta)?,
+            key,
+            ..note
+        });
+    }
+    Ok(moved)
+}
+
+#[cfg(test)]
+mod piano_drag_tests {
+    use super::*;
+
+    #[test]
+    fn note_edges_snap_and_preserve_the_opposite_end() {
+        let mut track = song::Track::default();
+        let note = track.add_note(120, 480, 64, 90);
+        let from = GridPoint {
+            tick: 120,
+            key: 64,
+        };
+        let to = GridPoint {
+            tick: 241,
+            key: 68,
+        };
+        let left = resized_note(note, true, from, to, 120);
+        assert_eq!((left.start, left.end, left.key), (240, 480, 64));
+        let right = resized_note(note, false, from, to, 120);
+        assert_eq!((right.start, right.end), (120, 600));
+        let far = GridPoint {
+            tick: 900,
+            key: 64,
+        };
+        assert_eq!(resized_note(note, true, from, far, 120).start, 479);
+        let beginning = GridPoint { tick: 0, key: 64 };
+        assert_eq!(resized_note(note, true, far, beginning, 120).start, 0);
+        assert_eq!(resized_note(note, false, far, beginning, 120).end, 121);
+    }
 }
 
 fn change_selection(model: &mut Model, changed: Vec<Note>) -> song::Result<()> {

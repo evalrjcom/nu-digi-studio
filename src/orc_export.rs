@@ -60,43 +60,29 @@ fn vlq(out: &mut Vec<u8>, value: u64) -> Result<()> {
     Ok(())
 }
 
-/// Song micros of `tick`: the smallest time the tempo clock maps at or past it.
-fn tick_micros(clock: &dyn Fn(u64) -> Tick, tick: Tick) -> u64 {
-    let mut high = 1_u64;
-    while clock(high) < tick && high < 1 << 52 {
-        high <<= 1;
-    }
-    let mut low = 0;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        if clock(mid) < tick {
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
-    }
-    low
-}
-
 fn micros_frames(micros: u64) -> u64 {
     (u128::from(micros) * u128::from(POOL_RATE) / 1_000_000) as u64
 }
 
 /// Renders `clip` (at most `limit` pool frames) to mono 16-bit at `POOL_RATE`.
 /// Linear-interpolation resampling; the clip's own fades/gain/envelope are baked in.
-fn render(clip: &Clip, limit: u64, pool: &mut Vec<i16>) {
+fn render(clip: &Clip, limit: u64, pool: &mut Vec<i16>) -> Result<()> {
     let wave = &clip.wave;
     let last = clip.edit.last.min(wave.samples.len() as u32);
     let first = clip.edit.first.min(last);
     if first >= last || wave.rate == 0 {
-        return;
+        return Ok(());
     }
     let span = u64::from(last - first);
     let step = f64::from(wave.rate) / f64::from(POOL_RATE);
     let frames = (span * u64::from(POOL_RATE))
         .div_ceil(u64::from(wave.rate))
         .min(limit);
-    pool.reserve(frames as usize);
+    // Check the format limit before requesting memory for unusually slow sources.
+    if frames > VLQ_MAX.saturating_sub(pool.len() as u64) {
+        return Err("The audio is too long for the ORC format (about 100 minutes).".into());
+    }
+    pool.try_reserve(frames as usize)?;
     for n in 0..frames {
         let position = n as f64 * step;
         let index = first as usize + position as usize;
@@ -113,6 +99,7 @@ fn render(clip: &Clip, limit: u64, pool: &mut Vec<i16>) {
         // Float headroom is clipped only here, at the 16-bit boundary.
         pool.push((value.clamp(-1.0, 1.0) * 32767.0).round() as i16);
     }
+    Ok(())
 }
 
 /// One lane: song tracks' clips placed in time, as pool ranges.
@@ -123,7 +110,10 @@ struct Lane {
 fn build_lane(clips: &[Clip], clock: &dyn Fn(u64) -> Tick, pool: &mut Vec<i16>) -> Result<Lane> {
     let mut ordered: Vec<(u64, &Clip)> = clips
         .iter()
-        .map(|clip| (micros_frames(tick_micros(clock, clip.start)), clip))
+        .map(|clip| {
+            // Use the same tick-to-time range as playback, including late clips.
+            (micros_frames(crate::tick_time(clock, clip.start, u64::MAX)), clip)
+        })
         .collect();
     ordered.sort_by_key(|&(at, _)| at);
     let mut placed = Vec::with_capacity(ordered.len());
@@ -133,10 +123,7 @@ fn build_lane(clips: &[Clip], clock: &dyn Fn(u64) -> Tick, pool: &mut Vec<i16>) 
             .get(index + 1)
             .map_or(u64::MAX, |&(next, _)| next - at);
         let start = pool.len();
-        render(clip, limit, pool);
-        if pool.len() as u64 > VLQ_MAX {
-            return Err("The audio is too long for the ORC format (about 100 minutes).".into());
-        }
+        render(clip, limit, pool)?;
         if pool.len() > start {
             placed.push((at, start as u32..pool.len() as u32));
         }

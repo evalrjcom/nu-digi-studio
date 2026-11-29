@@ -31,8 +31,8 @@ Choose **Track mixer** in the view selector. Each strip shows the track name, MI
 1. Open a MIDI file with **File → Open**, or open the built-in two-track song with **File → Open Demo**.
 2. Choose **Load SF2** and select a SoundFont 2 file. The software synth plays through the system default or a device selected in **Audio device**. On Linux the app also checks common system SoundFont locations. Set `NU_DIGI_ORCH_SF2` to load a specific file at startup.
 3. Press **Play** or activate **Loop** before playback. To send MIDI to hardware or another application, select its port in **Output**.
-4. Double-click a track lane to open its piano roll. Click the piano roll to add or select a note. Drag a note to move it in pitch and time. Right-click or press Delete with the roll focused to remove a note. The note fields below the roll set exact tick position, pitch, duration, and velocity. **Snap** controls the edit grid, and **New length** controls the duration of newly drawn notes.
-5. Add tracks with **+**. Select a MIDI channel and program and set bank, volume, and pan in the track table. Channel 10 is percussion in General MIDI. Click a **Prog** value or **SoundFont presets…** to browse banks, patches, and names in the loaded SoundFont. Select a preset, then click **Apply to track**. External devices share patch and controller settings per MIDI channel. Mute and Solo control playback and WAV export for the current session.
+4. Double-click a track lane to open its piano roll. Click the piano roll to add or select a note. Drag a note to move it in pitch and time, or drag either edge to resize it. The highlighted note follows the snap grid during the drag. Right-click or press Delete with the roll focused to remove a note. The note fields below the roll set exact tick position, pitch, duration, and velocity. **Snap** controls the edit grid, and **New length** controls the duration of newly drawn notes.
+5. Use **+ Add** to add a MIDI track, or **−** to remove the selected track. Select a MIDI channel and program and set bank, volume, and pan in the track table. Channel 10 is percussion in General MIDI. Click a **Prog** value or **SoundFont presets…** to browse banks, patches, and names in the loaded SoundFont. Select a preset, then click **Apply to track**. External devices share patch and controller settings per MIDI channel. Mute and Solo control playback and WAV export for the current session.
 6. Pick a port in **MIDI input…** in the upper-right corner, beside the audio device selector, then press **Record MIDI**. The app captures a take from the start of the timeline. Play or monitor the instrument on your MIDI device during capture. **Stop** adds the take as a new editable track.
 7. Use **File → Save Project** to save the arrangement as `.nds`, **Export MIDI** for standard MIDI, or **Export WAV** for a stereo 44.1 kHz, 16-bit mix.
 
@@ -46,6 +46,8 @@ For longer songs, set **First beat** to move horizontally and **Top key** to cha
 - Select the software audio output for WAV playback. Audio-only projects play and export without an SF2. Mixed audio/MIDI projects use the loaded SF2 for their MIDI parts.
 
 ### Digital Orchestrator import
+
+**File → Import MIDI into Tracks…** appends the MIDI-bearing tracks from one or more files to the open project at bar 1. It preserves their beat positions if the files use a different tick resolution. The project keeps its own tempo, meter, and key. Undo removes the whole import.
 
 **File → Open** accepts standard MIDI (`.mid`, `.midi`), RIFF MIDI (`.rmi`), and Voyetra Digital Orchestrator (`.orc`) with an embedded RIFF MIDI sequence. The importer uses MIDI program changes on each track's note channel, including setup on a separate track. Use a GM SoundFont for General MIDI sounds. Voyetra track patch metadata is restored as standard GM program changes when the track has no explicit startup program.
 

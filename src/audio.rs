@@ -195,6 +195,13 @@ fn is_track_local(status: u8, controller: u8) -> bool {
         || (status & 0xf0 == 0xb0 && matches!(controller, 0 | 7 | 10 | 32))
 }
 
+// Events exactly on the loop end still belong to the outgoing iteration.
+fn loop_tail(timeline: &Timeline, next: usize) -> &[Packet] {
+    let pending = &timeline.packets[next..];
+    let end = pending.partition_point(|packet| packet.micros <= timeline.duration);
+    &pending[..end]
+}
+
 impl Renderer {
     fn new(
         font: Option<&Arc<SoundFont>>,
@@ -653,6 +660,15 @@ impl Playback {
                         let position = clock.position.load(Ordering::Acquire);
                         let loops = clock.loops.load(Ordering::Relaxed);
                         if loops != audio_loops {
+                            // The PCM callback can wrap between MIDI polls. Flush events
+                            // from the completed iteration before restarting MIDI at zero.
+                            for packet in loop_tail(&timeline, index) {
+                                active[usize::from(packet.bytes[0] & 15)] = true;
+                                if let Err(err) = send_midi(&connection, &packet.bytes[..packet.len]) {
+                                    let _ = error_tx.send(err.to_string());
+                                    break 'play;
+                                }
+                            }
                             silence(&connection, &mut active);
                             index = 0;
                             audio_loops = loops;
@@ -1003,5 +1019,60 @@ mod mix_tests {
         assert_eq!(song.tracks[0].bus.meter().peak, piano_level);
         levels.1.set(0, 0, 0);
         assert!(render(&song).iter().all(|&sample| sample == 0.));
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+
+    #[test]
+    fn wav_wrap_restarts_samples_and_midi_tail_includes_the_boundary() -> Result<()> {
+        let wave = Arc::new(crate::wave::Wave {
+            path: std::path::PathBuf::new(),
+            rate: 48_000,
+            samples: vec![[0.1; 2], [0.2; 2], [0.3; 2], [0.4; 2]],
+            peaks: vec![0.4],
+        });
+        let clip = crate::wave::Clip::new(0, wave);
+        let timeline = Timeline {
+            clips: vec![crate::wave::PlaybackClip {
+                track: 0,
+                micros: 0,
+                wave: clip.wave,
+                edit: clip.edit,
+            }],
+            audio_tracks: vec![0],
+            instrument_tracks: vec![],
+            buses: vec![Arc::new(crate::bus::Bus::default())],
+            packets: [0, 70, 84, 85]
+                .into_iter()
+                .map(|micros| Packet {
+                    track: 0,
+                    micros,
+                    bytes: [0x80, 60, 0],
+                    len: 3,
+                })
+                .collect(),
+            duration: 84,
+        };
+        let levels = Arc::new(crate::effects::Levels::default());
+        let mut renderer = Renderer::new(None, timeline.wave_only(), 48_000, true, levels)?;
+        let mut left = [0.; 6];
+        let mut right = [0.; 6];
+        renderer.render(&mut left[..4], &mut right[..4]);
+        assert_eq!(renderer.frame, 4);
+        renderer.render(&mut left[4..], &mut right[4..]);
+        assert_eq!(renderer.frame, 2);
+        assert!(left[0] > 0.);
+        assert_eq!(left[..2], left[4..]);
+        assert_eq!(right[..2], right[4..]);
+
+        let tail = loop_tail(&timeline, 1);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].micros, 70);
+        assert_eq!(tail[1].micros, timeline.duration);
+        assert!(loop_tail(&timeline, 3).is_empty());
+        Ok(())
     }
 }
