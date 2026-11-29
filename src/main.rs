@@ -889,13 +889,13 @@ impl Ui {
                 let model = handle_model.try_borrow().ok()?;
                 grid_point(frame, &model, app::event_x(), app::event_y())
             };
-            let edge = |point| {
+            let edge = |frame: &Frame, point| {
                 let model = handle_model.try_borrow().ok()?;
                 note_edge(frame, &model, point, app::event_x())
             };
             match event {
                 Event::Move => {
-                    let cursor = if point().and_then(edge).is_some() {
+                    let cursor = if point().and_then(|point| edge(frame, point)).is_some() {
                         fltk::enums::Cursor::WE
                     } else {
                         fltk::enums::Cursor::Default
@@ -930,7 +930,7 @@ impl Ui {
                             let resize = if modifiers.contains(Shortcut::Shift) {
                                 None
                             } else {
-                                edge(point)
+                                edge(frame, point)
                             };
                             drag = Some((point, select, pencil, resize));
                         }
