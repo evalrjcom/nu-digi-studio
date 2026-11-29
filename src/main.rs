@@ -3629,12 +3629,10 @@ fn apply(
             model.playhead = model.cue;
             model.tick_at_time = Box::new(clock);
             model.recording = Some(recording);
-            if lead > 0
-                || ui.metronome.value()
-                || into_track
-                    && offset < duration
-                    && (model.font.is_some() || ui.output.value() > 0)
-            {
+            // A microphone take can use the arrangement as backing even on a new track.
+            let play_arrangement =
+                (into_track || model.audio_recorder.is_some()) && offset < duration;
+            if lead > 0 || ui.metronome.value() || play_arrangement {
                 // A failed backing output must not discard the recording.
                 if let Err(error) = apply(Action::RecordBacking, ui, model, background) {
                     model.record_lead = 0;
