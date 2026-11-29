@@ -3513,13 +3513,17 @@ fn apply(
                 );
             }
             let looping = ui.looping.value() && model.recording.is_none();
+            let midi = if ui.output.value() > 0 {
+                Some(midi_connection(model, ui.output.value() as usize - 1)?)
+            } else {
+                None
+            };
             let device = ui
                 .audio_device
                 .value()
                 .checked_sub(1)
                 .and_then(|index| model.sound_devices.get(index as usize));
-            model.playback = Some(if ui.output.value() > 0 {
-                let connection = midi_connection(model, ui.output.value() as usize - 1)?;
+            model.playback = Some(if let Some(connection) = midi {
                 audio::Playback::hardware(
                     connection,
                     timeline,
