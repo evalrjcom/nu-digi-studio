@@ -64,6 +64,7 @@ struct GridPoint {
 }
 #[derive(Clone, Copy)]
 enum Action {
+    Rewind,
     InputLatency,
     PunchIn,
     PunchOut,
@@ -3161,6 +3162,16 @@ fn apply(
                 ui.preset_window.show();
             }
         }
+        Action::Rewind => {
+            model.playback = None;
+            model.cue = 0;
+            model.jump_cue = None;
+            model.playhead = 0;
+            model.view_beat = 0;
+            ui.last_stop = None;
+            ui.clock.set_label("00:00.0");
+            ui.status.set_label("Returned to beginning");
+        }
         Action::TogglePlayback => {
             if let Some(playback) = model
                 .playback
@@ -4359,6 +4370,7 @@ struct SpaceShortcut {
     docked_piano: Box<dyn Fn(Event, bool) -> bool>,
     sender: app::Sender<Action>,
     held: bool,
+    last_tap: Option<std::time::Instant>,
 }
 
 thread_local! {
@@ -4382,6 +4394,7 @@ fn install_space_shortcut(ui: &Ui, sender: app::Sender<Action>) {
             sender,
             docked_piano: Box::new(ui.keyboard.docked_keys()),
             held: false,
+            last_tap: None,
         });
     });
     // Intercept transport Space before FLTK sends it to the focused button.
@@ -4401,6 +4414,7 @@ fn install_space_shortcut(ui: &Ui, sender: app::Sender<Action>) {
                 }
                 if event == Event::Unfocus {
                     shortcut.held = false;
+                    shortcut.last_tap = None;
                 }
                 let modifiers = app::event_state();
                 if event == Event::KeyDown
@@ -4432,7 +4446,17 @@ fn install_space_shortcut(ui: &Ui, sender: app::Sender<Action>) {
                 }
                 if !shortcut.held {
                     shortcut.held = true;
-                    shortcut.sender.send(Action::TogglePlayback);
+                    let now = std::time::Instant::now();
+                    let double_tap = shortcut
+                        .last_tap
+                        .take()
+                        .is_some_and(|last| now.duration_since(last).as_millis() <= 400);
+                    if double_tap {
+                        shortcut.sender.send(Action::Rewind);
+                    } else {
+                        shortcut.last_tap = Some(now);
+                        shortcut.sender.send(Action::TogglePlayback);
+                    }
                 }
                 true
             });
