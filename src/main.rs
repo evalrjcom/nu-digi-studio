@@ -448,6 +448,8 @@ struct Ui {
     remove_track: Button,
     keyboard: keyboard::Keyboard,
     last_stop: Option<std::time::Instant>,
+    /// Last piano-routing error shown by `sync`; avoids re-posting it on every action.
+    piano_error: Option<String>,
     presets: Vec<(i32, i32)>,
     bpm: Input,
     output: Choice,
@@ -1220,6 +1222,7 @@ impl Ui {
             remove_track,
             keyboard: keyboard::Keyboard::new(tx),
             last_stop: None,
+            piano_error: None,
             presets: Vec::new(),
             bpm,
             output,
@@ -1269,9 +1272,18 @@ impl Ui {
 
     fn sync(&mut self, model: &mut Model) {
         if self.keyboard.connected() || model.midi_monitor.is_some() {
-            if let Err(error) = connect_piano(self, model) {
-                self.keyboard.disconnect();
-                self.status.set_label(&error.to_string());
+            match connect_piano(self, model) {
+                Ok(()) => self.piano_error = None,
+                Err(error) => {
+                    self.keyboard.disconnect();
+                    // Report only when the failure changes; sync runs after every
+                    // action and must not overwrite "Playing", "Saved", etc.
+                    let message = error.to_string();
+                    if self.piano_error.as_deref() != Some(&message) {
+                        self.status.set_label(&message);
+                        self.piano_error = Some(message);
+                    }
+                }
             }
         }
         let path = model
@@ -1833,26 +1845,27 @@ fn midi_connection(model: &mut Model, index: usize) -> song::Result<audio::Share
 /// Where the virtual piano sounds: the selected MIDI output, else the SoundFont, else
 /// Windows' built-in GS Wavetable Synth. The fallback changes only the piano's route,
 /// not the playback output, so WAV-only projects keep playing through software audio.
-fn piano_route(
-    ui: &mut Ui,
-    model: &mut Model,
-) -> song::Result<Option<(String, audio::SharedMidiOut)>> {
+/// A piano output plus, when the GS fallback was chosen, a note to show the user.
+type PianoRoute = (Option<(String, audio::SharedMidiOut)>, Option<String>);
+
+fn piano_route(ui: &mut Ui, model: &mut Model) -> song::Result<PianoRoute> {
     let index = match ui.output.value().checked_sub(1) {
         Some(index) => index as usize,
-        None if model.font.is_some() => return Ok(None),
+        None if model.font.is_some() => return Ok((None, None)),
         None => match model
             .outputs
             .iter()
             .position(|output| audio::is_gs_wavetable(&output.name))
         {
             Some(index) => {
-                ui.status.set_label(&format!(
+                let note = format!(
                     "No SoundFont loaded · the virtual piano plays through {}.",
                     model.outputs[index].name
-                ));
-                index
+                );
+                let name = model.outputs[index].name.clone();
+                return Ok((Some((name, midi_connection(model, index)?)), Some(note)));
             }
-            None => return Ok(None),
+            None => return Ok((None, None)),
         },
     };
     let name = model
@@ -1860,7 +1873,7 @@ fn piano_route(
         .get(index)
         .map(|output| output.name.clone())
         .ok_or("Refresh MIDI outputs and choose a device.")?;
-    Ok(Some((name, midi_connection(model, index)?)))
+    Ok((Some((name, midi_connection(model, index)?)), None))
 }
 
 /// Settings key holding the last chosen MIDI output name ("" = Software SoundFont).
@@ -1901,19 +1914,24 @@ fn startup_output(ui: &mut Ui, model: &mut Model) {
 
 /// Points the virtual piano at the current output without showing its window.
 fn connect_piano(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
-    let midi = piano_route(ui, model)?;
+    let (midi, note) = piano_route(ui, model)?;
     let device = ui
         .audio_device
         .value()
         .checked_sub(1)
         .and_then(|index| model.sound_devices.get(index as usize));
-    ui.keyboard.connect(
+    let changed = ui.keyboard.connect(
         model.font.as_ref(),
         midi,
         &model.song.tracks[model.track],
         model.effects.clone(),
         device,
-    )
+    )?;
+    // Announce the GS fallback only when the route actually switches to it.
+    if let Some(note) = note.filter(|_| changed) {
+        ui.status.set_label(&note);
+    }
+    Ok(())
 }
 
 fn connect_midi_input(ui: &mut Ui, model: &mut Model) -> song::Result<()> {

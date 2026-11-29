@@ -465,6 +465,8 @@ impl Keyboard {
 
     /// Routes the piano to `midi` (a MIDI output) or, without one, to the SoundFont.
     /// Re-sends the track's bank, volume, pan and program whenever the route changes.
+    /// Returns `true` when the route or instrument changed, so callers can report
+    /// routing once instead of on every UI sync.
     pub fn connect(
         &mut self,
         font: Option<&Arc<rustysynth::SoundFont>>,
@@ -472,7 +474,7 @@ impl Keyboard {
         track: &song::Track,
         levels: Arc<effects::Levels>,
         device: Option<&audio::SoundDevice>,
-    ) -> song::Result<()> {
+    ) -> song::Result<bool> {
         let channel = track.channel;
         let patch = [
             track.setting(Some(0)),
@@ -491,7 +493,7 @@ impl Keyboard {
                     .is_some_and(|sink| sink.matches(midi.as_ref().map(|(name, _)| name.as_str())))
         };
         if unchanged {
-            return Ok(());
+            return Ok(false);
         }
         let sink = match (midi, font) {
             (Some((port, output)), _) => Sink::Midi { port, output },
@@ -535,7 +537,7 @@ impl Keyboard {
         state.channel = channel;
         state.patch = patch;
         state.sink = Some(sink);
-        Ok(())
+        Ok(true)
     }
 
     pub fn show(&mut self) {

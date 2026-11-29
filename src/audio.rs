@@ -100,12 +100,19 @@ pub fn load_font(path: &Path) -> Result<Arc<SoundFont>> {
     Ok(Arc::new(SoundFont::new(&mut File::open(path)?)?))
 }
 
+/// Upper bound on how long a hybrid MIDI worker waits for the audio callback to
+/// apply a seek before it trusts the clock again.
+const SEEK_ACK_TIMEOUT: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 pub struct Progress {
     pub position: AtomicU64,
     pub done: AtomicBool,
     pub paused: AtomicBool,
     loops: AtomicU64,
+    // Repositions applied by the audio callback; lets a hybrid MIDI worker tell
+    // whether `position` already reflects a seek it requested.
+    seeks: AtomicU64,
 }
 
 enum Backend {
@@ -523,8 +530,10 @@ impl Playback {
                         for packet in note_rx.try_iter() {
                             Renderer::dispatch(&mut renderer.stems, packet);
                         }
+                        let mut applied_seeks = 0_u64;
                         for update in updates.try_iter() {
                             if let Some(micros) = update.reposition {
+                                applied_seeks += 1;
                                 for stem in &mut renderer.stems {
                                     stem.synth.reset();
                                 }
@@ -573,6 +582,11 @@ impl Playback {
                                 as u64,
                             Ordering::Release,
                         );
+                        if applied_seeks > 0 {
+                            // Published after `position`, so a reader that observes the
+                            // new count (Acquire) also observes the post-seek position.
+                            state.seeks.fetch_add(applied_seeks, Ordering::Release);
+                        }
                         state.done.store(
                             !renderer.looping && renderer.frame >= renderer.end_frame,
                             Ordering::Relaxed,
@@ -654,28 +668,48 @@ impl Playback {
                 let mut offset = 0_u64;
                 let mut index = 0;
                 let mut audio_loops = 0;
+                // Seeks sent to the audio companion, and the target/time of the newest
+                // one not yet applied by its callback.
+                let mut requested_seeks = 0_u64;
+                let mut pending_seek: Option<(u64, Instant)> = None;
                 'play: while !cancelled.load(Ordering::Relaxed) {
                     let mut elapsed = if let Some(clock) = &audio_clock {
-                        // Schedule MIDI from the WAV sample clock to avoid drift across loops.
-                        let position = clock.position.load(Ordering::Acquire);
-                        let loops = clock.loops.load(Ordering::Relaxed);
-                        if loops != audio_loops {
-                            // The PCM callback can wrap between MIDI polls. Flush events
-                            // from the completed iteration before restarting MIDI at zero.
-                            for packet in loop_tail(&timeline, index) {
-                                active[usize::from(packet.bytes[0] & 15)] = true;
-                                if let Err(err) =
-                                    send_midi(&connection, &packet.bytes[..packet.len])
-                                {
-                                    let _ = error_tx.send(err.to_string());
-                                    break 'play;
-                                }
+                        let acknowledged = clock.seeks.load(Ordering::Acquire) >= requested_seeks;
+                        // A stalled/broken stream must not freeze MIDI forever.
+                        let stale = pending_seek
+                            .is_some_and(|(_, since)| since.elapsed() > SEEK_ACK_TIMEOUT);
+                        if let Some((target, _)) = pending_seek.filter(|_| !acknowledged && !stale)
+                        {
+                            // The callback has not applied the seek yet: the clock still
+                            // shows the old position, which would burst every packet in
+                            // between (or skip ahead). Hold at the requested target.
+                            target
+                        } else {
+                            if pending_seek.take().is_some() {
+                                // Loop wraps counted before the seek belong to the old run.
+                                audio_loops = clock.loops.load(Ordering::Relaxed);
                             }
-                            silence(&connection, &mut active);
-                            index = 0;
-                            audio_loops = loops;
+                            // Schedule MIDI from the WAV sample clock to avoid drift across loops.
+                            let position = clock.position.load(Ordering::Acquire);
+                            let loops = clock.loops.load(Ordering::Relaxed);
+                            if loops != audio_loops {
+                                // The PCM callback can wrap between MIDI polls. Flush events
+                                // from the completed iteration before restarting MIDI at zero.
+                                for packet in loop_tail(&timeline, index) {
+                                    active[usize::from(packet.bytes[0] & 15)] = true;
+                                    if let Err(err) =
+                                        send_midi(&connection, &packet.bytes[..packet.len])
+                                    {
+                                        let _ = error_tx.send(err.to_string());
+                                        break 'play;
+                                    }
+                                }
+                                silence(&connection, &mut active);
+                                index = 0;
+                                audio_loops = loops;
+                            }
+                            position
                         }
-                        position
                     } else {
                         offset.saturating_add(origin.elapsed().as_micros() as u64)
                     };
@@ -690,6 +724,10 @@ impl Playback {
                     for update in updates.try_iter() {
                         if let Some(position) = update.reposition {
                             silence(&connection, &mut active);
+                            if audio_clock.is_some() {
+                                requested_seeks += 1;
+                                pending_seek = Some((position, Instant::now()));
+                            }
                             offset = position;
                             origin = Instant::now();
                             elapsed = position;
@@ -725,7 +763,8 @@ impl Playback {
                         index += 1;
                     }
                     if let Some(clock) = &audio_clock {
-                        if clock.done.load(Ordering::Relaxed) {
+                        // `done` is stale until a pending seek lands.
+                        if pending_seek.is_none() && clock.done.load(Ordering::Relaxed) {
                             break;
                         }
                         thread::park_timeout(Duration::from_millis(1));
