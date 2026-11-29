@@ -1,4 +1,4 @@
-# Nu-Digi-Studio 0.9.7
+# Nu-Digi-Studio 0.9.9
 
 Nu-Digi-Studio is a lightweight desktop MIDI and audio studio in Rust and FLTK. Arrange MIDI and WAV clips, audition instruments on a virtual piano, and export a stereo mix. You can also route the arrangement to an external MIDI device.
 
@@ -102,7 +102,7 @@ Track and mixer views show the instrument associated with each track’s initial
 
 ## Virtual piano and track effects
 
-With an SF2 loaded, open **Playback → Virtual piano** or press **Ctrl+K**. The window auditions the channel, bank, and patch of the track selected when you open it. Click a piano key or hold its printed computer key. The white keys are `qwertyuiop[]\`. Number keys `1–9` play the black keys from left to right. The left and right arrows move the keyboard by an octave. The chord indicator beside **Dock** shows the chord formed by the keys you hold, including notes held with the mouse.
+Open **Playback → Virtual piano** or press **Ctrl+K**. The piano plays through the MIDI output chosen in the output selector, such as **Microsoft GS Wavetable Synth** on Windows or a hardware synth. With **Software SoundFont** selected, it plays through the loaded SF2. If no SF2 is loaded, the piano uses Microsoft GS Wavetable Synth when Windows provides it, and the status line says so. Song playback keeps its own output setting. On Windows, Nu-Digi-Studio selects Microsoft GS Wavetable Synth at startup, so the piano and song playback work without an SF2. It doesn't do this when the song opened at startup contains WAV clips, because GS can't play them. After that, the app remembers the output you last chose in the selector, including **Software SoundFont**, and starts with it next time. A remembered device that isn't connected falls back to software output. The piano and song playback share one connection to a MIDI output, so you can play along with the song on the same device. Some Windows drivers allow only one connection at a time, so a second one would fail with "device in use". Changing the output, loading an SF2, or clicking **Refresh** moves the piano to the new output and releases any held notes. The piano auditions the channel, bank, and patch of the track selected when you open it. Click a piano key or hold its printed computer key. The white keys are `qwertyuiop[]\`. Number keys `1–9` play the black keys from left to right. The left and right arrows move the keyboard by an octave. The chord indicator beside **Dock** shows the chord formed by the keys you hold, including notes held with the mouse.
 
 In **Track Mixer**, drag the Reverb, Chorus, or Delay slider on an individual track. These effects process SoundFont and WAV tracks before the master effects. Track effects are included in studio saves and GUI WAV exports.
 

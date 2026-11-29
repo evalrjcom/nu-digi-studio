@@ -182,6 +182,8 @@ struct Model {
     dirty: bool,
     font: Option<Arc<rustysynth::SoundFont>>,
     outputs: Vec<audio::Output>,
+    /// The open MIDI output (port name, connection), shared by playback and the piano.
+    midi_out: Option<(String, audio::SharedMidiOut)>,
     sound_devices: Vec<audio::SoundDevice>,
     playback: Option<audio::Playback>,
     recording: Option<recording::Recording>,
@@ -258,6 +260,7 @@ impl Model {
             dirty: false,
             font: None,
             outputs: vec![],
+            midi_out: None,
             sound_devices: Vec::new(),
             playback: None,
             recording: None,
@@ -1711,6 +1714,111 @@ fn finish_audio_take(model: &mut Model) -> song::Result<Option<String>> {
     Ok(Some(status))
 }
 
+/// Returns the shared connection for MIDI output `index`, opening it on first use.
+/// Reusing one connection avoids "device in use" errors from single-client drivers.
+fn midi_connection(model: &mut Model, index: usize) -> song::Result<audio::SharedMidiOut> {
+    let port = model
+        .outputs
+        .get(index)
+        .ok_or("Refresh MIDI outputs and choose a device.")?;
+    if let Some((name, connection)) = &model.midi_out {
+        if *name == port.name {
+            return Ok(connection.clone());
+        }
+    }
+    // Close the previous port before opening another one.
+    model.midi_out = None;
+    let connection = audio::connect_output(&port.port)?;
+    model.midi_out = Some((port.name.clone(), connection.clone()));
+    Ok(connection)
+}
+
+/// Where the virtual piano sounds: the selected MIDI output, else the SoundFont, else
+/// Windows' built-in GS Wavetable Synth. The fallback changes only the piano's route,
+/// not the playback output, so WAV-only projects keep playing through software audio.
+fn piano_route(
+    ui: &mut Ui,
+    model: &mut Model,
+) -> song::Result<Option<(String, audio::SharedMidiOut)>> {
+    let index = match ui.output.value().checked_sub(1) {
+        Some(index) => index as usize,
+        None if model.font.is_some() => return Ok(None),
+        None => match model
+            .outputs
+            .iter()
+            .position(|output| audio::is_gs_wavetable(&output.name))
+        {
+            Some(index) => {
+                ui.status.set_label(&format!(
+                    "No SoundFont loaded · the virtual piano plays through {}.",
+                    model.outputs[index].name
+                ));
+                index
+            }
+            None => return Ok(None),
+        },
+    };
+    let name = model
+        .outputs
+        .get(index)
+        .map(|output| output.name.clone())
+        .ok_or("Refresh MIDI outputs and choose a device.")?;
+    Ok(Some((name, midi_connection(model, index)?)))
+}
+
+/// Settings key holding the last chosen MIDI output name ("" = Software SoundFont).
+const OUTPUT_KEY: &str = "midi-output";
+
+/// Selects the startup output: the one chosen last time, otherwise on Windows the
+/// built-in Microsoft GS Wavetable Synth. The port is opened now so a missing or busy
+/// device is reported at startup instead of on the first note.
+fn startup_output(ui: &mut Ui, model: &mut Model) {
+    let index = match model.settings.get(OUTPUT_KEY) {
+        // The user chose Software SoundFont; respect it.
+        Some("") => return,
+        // A saved device that is not plugged in leaves the software default in place.
+        Some(name) => model.outputs.iter().position(|output| output.name == name),
+        // First run: GS cannot play WAV clips, so keep software output for audio projects.
+        None if cfg!(windows) && !model.song.tracks.iter().any(|track| track.is_audio()) => model
+            .outputs
+            .iter()
+            .position(|output| audio::is_gs_wavetable(&output.name)),
+        None => None,
+    };
+    let Some(index) = index else {
+        return;
+    };
+    ui.output.set_value(index as i32 + 1);
+    let name = model.outputs[index].name.clone();
+    match midi_connection(model, index) {
+        Ok(_) => ui.status.set_label(&format!("MIDI output: {name}")),
+        Err(error) => {
+            ui.output.set_value(0);
+            model.midi_out = None;
+            ui.status.set_label(&format!(
+                "{name} is unavailable ({error}); using software output."
+            ));
+        }
+    }
+}
+
+/// Points the virtual piano at the current output without showing its window.
+fn connect_piano(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
+    let midi = piano_route(ui, model)?;
+    let device = ui
+        .audio_device
+        .value()
+        .checked_sub(1)
+        .and_then(|index| model.sound_devices.get(index as usize));
+    ui.keyboard.connect(
+        model.font.as_ref(),
+        midi,
+        &model.song.tracks[model.track],
+        model.effects.clone(),
+        device,
+    )
+}
+
 /// An audio-input menu entry: device name, ordinal among same-named devices, channels.
 type AudioChoice = (String, usize, audio_input::Routing);
 
@@ -2258,21 +2366,8 @@ fn apply(
             }
         }
         Action::VirtualKeyboard => {
-            let font = model
-                .font
-                .as_ref()
-                .ok_or("Load an SF2 SoundFont to play the virtual piano.")?;
-            let device = ui
-                .audio_device
-                .value()
-                .checked_sub(1)
-                .and_then(|index| model.sound_devices.get(index as usize));
-            ui.keyboard.open(
-                font,
-                &model.song.tracks[model.track],
-                model.effects.clone(),
-                device,
-            )?;
+            connect_piano(ui, model)?;
+            ui.keyboard.show();
         }
         Action::BusValue(i, col, v) => {
             let bus = if i == usize::MAX {
@@ -3166,6 +3261,15 @@ fn apply(
             ) {
                 ui.set_font(model, &path)?;
                 ui.status.set_label("SoundFont loaded.");
+                // Loading a font selects software output; the piano follows it.
+                model.midi_out = None;
+                if ui.keyboard.connected() {
+                    if let Err(error) = connect_piano(ui, model) {
+                        ui.keyboard.disconnect();
+                        ui.status
+                            .set_label(&format!("Virtual piano unavailable: {error}"));
+                    }
+                }
             }
         }
         Action::InputLatency => {
@@ -3290,6 +3394,9 @@ fn apply(
         }
         Action::Refresh => {
             model.playback = None;
+            // Reopen ports after a rescan: a replugged device needs a fresh connection.
+            ui.keyboard.disconnect();
+            model.midi_out = None;
             ui.refresh_outputs(model);
         }
         Action::Jump(direction) => {
@@ -3412,11 +3519,8 @@ fn apply(
                         "Select software audio output to play this project’s WAV tracks.".into(),
                     );
                 }
-                let port = model
-                    .outputs
-                    .get(ui.output.value() as usize - 1)
-                    .ok_or("Refresh MIDI outputs and choose a device.")?;
-                audio::Playback::hardware(port.port.clone(), timeline, looping)?
+                let connection = midi_connection(model, ui.output.value() as usize - 1)?;
+                audio::Playback::hardware(connection, timeline, looping)?
             } else {
                 let font = model.font.as_ref();
                 let index = ui.audio_device.value();
@@ -3547,6 +3651,30 @@ fn apply(
                 ui.clock.set_label("00:00.0");
                 ui.status
                     .set_label("Playback stopped after changing the output.");
+            }
+            // Remember the choice for the next start; a failed save only loses the default.
+            let chosen = ui
+                .output
+                .value()
+                .checked_sub(1)
+                .and_then(|index| model.outputs.get(index as usize))
+                .map_or(String::new(), |output| output.name.clone());
+            if model.settings.get(OUTPUT_KEY) != Some(chosen.as_str()) {
+                if let Err(error) = model.settings.set(OUTPUT_KEY, &chosen) {
+                    eprintln!("Could not save the MIDI output choice: {error}");
+                }
+            }
+            if ui.output.value() == 0 && model.font.is_some() {
+                // Release the MIDI port so other programs can use it.
+                model.midi_out = None;
+            }
+            if ui.keyboard.connected() {
+                // Follow the new output; a failure leaves the piano silent, not the UI stuck.
+                if let Err(error) = connect_piano(ui, model) {
+                    ui.keyboard.disconnect();
+                    ui.status
+                        .set_label(&format!("Virtual piano unavailable: {error}"));
+                }
             }
         }
         Action::Stop => {
@@ -4343,6 +4471,8 @@ fn main() {
                     .set_label(&format!("Could not load default SoundFont: {error}"));
             }
         }
+        // After the SoundFont: loading one resets the selector to software output.
+        startup_output(&mut ui, &mut model);
         ui.sync(&mut model);
     }
     install_space_shortcut(&ui, send);

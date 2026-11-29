@@ -15,14 +15,49 @@ const BLACK: [(usize, u8); 9] = [
 ];
 const KEYS: &str = "q1w2er3t4y5ui6o7p[8]9\\";
 
+/// Where piano notes sound.
+enum Sink {
+    /// The built-in SoundFont synth on its own audio stream.
+    Synth {
+        sender: Sender<song::Packet>,
+        _stream: audio::Playback,
+    },
+    /// A MIDI output such as Microsoft GS Wavetable Synth, shared with song playback.
+    Midi {
+        port: String,
+        output: audio::SharedMidiOut,
+    },
+}
+
+impl Sink {
+    fn send(&self, note: song::Packet) {
+        match self {
+            // A closed stream or port only silences the piano; it must not panic the UI.
+            Self::Synth { sender, .. } => {
+                let _ = sender.send(note);
+            }
+            Self::Midi { output, .. } => {
+                let _ = audio::send_midi(output, &note.bytes[..note.len]);
+            }
+        }
+    }
+
+    fn matches(&self, midi: Option<&str>) -> bool {
+        match (self, midi) {
+            (Self::Synth { .. }, None) => true,
+            (Self::Midi { port, .. }, Some(name)) => port == name,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     base: u8,
     held: [bool; 22],
     mouse: Option<usize>,
     channel: u8,
-    sender: Option<Sender<song::Packet>>,
-    stream: Option<audio::Playback>,
+    sink: Option<Sink>,
     capture: Option<crate::recording::Capture>,
     docked: bool,
 }
@@ -58,8 +93,8 @@ impl State {
                 if after { 96 } else { 0 },
                 3,
             );
-            if let Some(sender) = &self.sender {
-                let _ = sender.send(note);
+            if let Some(sink) = &self.sink {
+                sink.send(note);
             }
             if let Some(capture) = &self.capture {
                 capture.send(note.bytes);
@@ -323,50 +358,92 @@ impl Keyboard {
         self.chord.redraw();
     }
 
-    pub fn open(
+    /// True while the piano has somewhere to send notes.
+    pub fn connected(&self) -> bool {
+        self.state.borrow().sink.is_some()
+    }
+
+    /// Releases held notes and closes the piano's output.
+    pub fn disconnect(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.release();
+        state.sink = None;
+    }
+
+    /// Routes the piano to `midi` (a MIDI output) or, without one, to the SoundFont.
+    /// Re-sends the track's bank, volume, pan and program whenever the route changes.
+    pub fn connect(
         &mut self,
-        font: &Arc<rustysynth::SoundFont>,
+        font: Option<&Arc<rustysynth::SoundFont>>,
+        midi: Option<(String, audio::SharedMidiOut)>,
         track: &song::Track,
         levels: Arc<effects::Levels>,
         device: Option<&audio::SoundDevice>,
     ) -> song::Result<()> {
-        if self.state.borrow().stream.is_none() {
-            let channel = track.channel;
-            let timeline = song::Timeline {
-                clips: vec![],
-                audio_tracks: vec![],
-                instrument_tracks: vec![0],
-                buses: vec![Arc::new(track.bus.snapshot())],
-                packets: vec![],
-                duration: 86_400_000_000,
-            };
-            // Keep audition voices separate from the song's transport and export.
-            let stream =
-                audio::Playback::software(Some(font), timeline, true, device, levels, true)?;
-            // FIX: report a missing audition input as an error instead of panicking the UI.
-            let sender = stream
-                .notes
-                .as_ref()
-                .ok_or("The software synthesizer has no audition input.")?
-                .clone();
-            for (cc, value) in [
-                (0, track.setting(Some(0))),
-                (7, track.setting(Some(7))),
-                (10, track.setting(Some(10))),
-            ] {
-                sender.send(packet(channel, 0xb0, cc, value, 3))?;
-            }
-            sender.send(packet(channel, 0xc0, track.setting(None), 0, 2))?;
-            let mut state = self.state.borrow_mut();
-            state.channel = channel;
-            state.sender = Some(sender);
-            state.stream = Some(stream);
+        let channel = track.channel;
+        let unchanged = {
+            let state = self.state.borrow();
+            state.channel == channel
+                && state
+                    .sink
+                    .as_ref()
+                    .is_some_and(|sink| sink.matches(midi.as_ref().map(|(name, _)| name.as_str())))
+        };
+        if unchanged {
+            return Ok(());
         }
+        let sink = match (midi, font) {
+            (Some((port, output)), _) => Sink::Midi { port, output },
+            (None, Some(font)) => {
+                let timeline = song::Timeline {
+                    clips: vec![],
+                    audio_tracks: vec![],
+                    instrument_tracks: vec![0],
+                    buses: vec![Arc::new(track.bus.snapshot())],
+                    packets: vec![],
+                    duration: 86_400_000_000,
+                };
+                // Keep audition voices separate from the song's transport and export.
+                let stream =
+                    audio::Playback::software(Some(font), timeline, true, device, levels, true)?;
+                // FIX: report a missing audition input as an error instead of panicking the UI.
+                let sender = stream
+                    .notes
+                    .as_ref()
+                    .ok_or("The software synthesizer has no audition input.")?
+                    .clone();
+                Sink::Synth {
+                    sender,
+                    _stream: stream,
+                }
+            }
+            (None, None) => {
+                return Err("Load an SF2 SoundFont, or choose a MIDI output such as \
+                     Microsoft GS Wavetable Synth, to play the virtual piano."
+                    .into())
+            }
+        };
+        for (cc, value) in [
+            (0, track.setting(Some(0))),
+            (7, track.setting(Some(7))),
+            (10, track.setting(Some(10))),
+        ] {
+            sink.send(packet(channel, 0xb0, cc, value, 3));
+        }
+        sink.send(packet(channel, 0xc0, track.setting(None), 0, 2));
+        let mut state = self.state.borrow_mut();
+        // Notes held on the old route must not hang there.
+        state.release();
+        state.channel = channel;
+        state.sink = Some(sink);
+        Ok(())
+    }
+
+    pub fn show(&mut self) {
         self.state.borrow_mut().docked = false;
         self.window.show();
         self.keys.redraw();
         self.chord.redraw();
-        Ok(())
     }
 }
 

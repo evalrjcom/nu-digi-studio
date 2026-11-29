@@ -36,6 +36,32 @@ pub fn outputs() -> Result<Vec<Output>> {
         .collect())
 }
 
+/// One open MIDI output shared by song playback and the virtual piano. Windows WinMM
+/// drivers (including Microsoft GS Wavetable Synth) may refuse a second open of the same
+/// port, so the studio keeps a single connection and both users lock it per message.
+pub type SharedMidiOut = Arc<std::sync::Mutex<midir::MidiOutputConnection>>;
+
+pub fn connect_output(port: &MidiOutputPort) -> Result<SharedMidiOut> {
+    let connection = MidiOutput::new("Nu-Digi-Studio")?
+        .connect(port, "Composer output")
+        .map_err(|err| err.to_string())?;
+    Ok(Arc::new(std::sync::Mutex::new(connection)))
+}
+
+/// Sends one message; a poisoned lock still holds a usable connection.
+pub fn send_midi(output: &SharedMidiOut, bytes: &[u8]) -> Result<()> {
+    output
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .send(bytes)
+        .map_err(|err| err.to_string().into())
+}
+
+/// Microsoft's built-in General MIDI synthesizer on Windows.
+pub fn is_gs_wavetable(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("gs wavetable")
+}
+
 pub fn is_sound_blaster(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [
@@ -545,10 +571,8 @@ impl Playback {
         })
     }
 
-    pub fn hardware(port: MidiOutputPort, timeline: Timeline, looping: bool) -> Result<Self> {
-        let mut connection = MidiOutput::new("Nu-Digi-Studio")?
-            .connect(&port, "Composer output")
-            .map_err(|err| err.to_string())?;
+    pub fn hardware(connection: SharedMidiOut, timeline: Timeline, looping: bool) -> Result<Self> {
+        let (notes, note_rx) = std::sync::mpsc::channel::<Packet>();
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&stop);
         let progress = Arc::new(Progress::default());
@@ -559,12 +583,11 @@ impl Playback {
             .name("midi-output".into())
             .spawn(move || {
                 let mut active = [false; 16];
-                let silence = |connection: &mut midir::MidiOutputConnection,
-                               active: &mut [bool; 16]| {
+                let silence = |connection: &SharedMidiOut, active: &mut [bool; 16]| {
                     for (channel, used) in active.iter_mut().enumerate().filter(|(_, used)| **used)
                     {
                         for (cc, value) in [(64, 0), (66, 0), (120, 0), (123, 0)] {
-                            let _ = connection.send(&[0xb0 | channel as u8, cc, value]);
+                            let _ = send_midi(connection, &[0xb0 | channel as u8, cc, value]);
                         }
                         *used = false;
                     }
@@ -575,16 +598,24 @@ impl Playback {
                 let mut index = 0;
                 'play: while !cancelled.load(Ordering::Relaxed) {
                     let mut elapsed = offset + origin.elapsed().as_micros() as u64;
+                    // Live notes (virtual piano during playback/recording) go out immediately.
+                    for packet in note_rx.try_iter() {
+                        active[usize::from(packet.bytes[0] & 15)] = true;
+                        if let Err(err) = send_midi(&connection, &packet.bytes[..packet.len]) {
+                            let _ = error_tx.send(err.to_string());
+                            break 'play;
+                        }
+                    }
                     for update in updates.try_iter() {
                         if let Some(position) = update.reposition {
-                            silence(&mut connection, &mut active);
+                            silence(&connection, &mut active);
                             offset = position;
                             origin = Instant::now();
                             elapsed = position;
                         }
                         for packet in update.messages {
                             active[usize::from(packet.bytes[0] & 15)] = true;
-                            if let Err(err) = connection.send(&packet.bytes[..packet.len]) {
+                            if let Err(err) = send_midi(&connection, &packet.bytes[..packet.len]) {
                                 let _ = error_tx.send(err.to_string());
                                 break 'play;
                             }
@@ -606,7 +637,7 @@ impl Playback {
                     while let Some(p) = timeline.packets.get(index).filter(|p| p.micros <= elapsed)
                     {
                         active[usize::from(p.bytes[0] & 15)] = true;
-                        if let Err(err) = connection.send(&p.bytes[..p.len]) {
+                        if let Err(err) = send_midi(&connection, &p.bytes[..p.len]) {
                             let _ = error_tx.send(err.to_string());
                             break 'play;
                         }
@@ -616,7 +647,7 @@ impl Playback {
                         if !looping {
                             break;
                         }
-                        silence(&mut connection, &mut active);
+                        silence(&connection, &mut active);
                         index = 0;
                         offset = 0;
                         origin = Instant::now();
@@ -630,11 +661,11 @@ impl Playback {
                         next.saturating_sub(elapsed).min(2000),
                     ));
                 }
-                silence(&mut connection, &mut active);
+                silence(&connection, &mut active);
                 state.done.store(true, Ordering::Relaxed);
             })?;
         Ok(Self {
-            notes: None,
+            notes: Some(notes),
             edits,
             progress,
             errors,
@@ -800,6 +831,13 @@ fn write_wav(path: &Path, mut renderer: Renderer, total_frames: u64) -> Result<(
 
 #[cfg(test)]
 mod mix_tests {
+    #[test]
+    fn gs_wavetable_is_recognized_by_its_windows_names() {
+        assert!(is_gs_wavetable("Microsoft GS Wavetable Synth"));
+        assert!(is_gs_wavetable("Microsoft GS Wavetable SW Synth"));
+        assert!(!is_gs_wavetable("Roland SC-55"));
+    }
+
     use super::*;
     use crate::{effects::Levels, song::Song};
 
