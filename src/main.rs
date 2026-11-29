@@ -71,6 +71,8 @@ enum Action {
     PunchClear,
     MeasureLatency,
     AudioInputChanged,
+    MidiInputChanged,
+    Devices,
     CleanRecordings,
     ExportStems,
     ExportVstEffect,
@@ -212,6 +214,7 @@ struct Model {
     export_in_progress: bool,
     vst_bounce_in_progress: bool,
     inputs: Vec<recording::InputPort>,
+    midi_monitor: Option<recording::Recording>,
     view_beat: Tick,
     track_scroll: usize,
     last_beat: Tick,
@@ -287,6 +290,7 @@ impl Model {
             export_in_progress: false,
             vst_bounce_in_progress: false,
             inputs: Vec::new(),
+            midi_monitor: None,
             view_beat: 0,
             track_scroll: 0,
             last_beat: 0,
@@ -432,6 +436,7 @@ fn menu_item(
 }
 
 struct Ui {
+    devices: Window,
     effects: Window,
     win: Window,
     arrangement: Frame,
@@ -489,7 +494,7 @@ impl Ui {
         win.set_color(BG);
         win.size_range(1160, 690, 0, 0);
 
-        let mut menu = MenuBar::new(0, 0, 600, 36, None);
+        let mut menu = MenuBar::new(0, 0, WIDTH, 36, None);
         menu.set_color(PANEL);
         for (path, key, action) in [
             ("File/New", Some('n'), Action::New),
@@ -790,13 +795,7 @@ impl Ui {
             arrow.set_tooltip(hint);
             arrow.emit(tx, Action::TempoStep(step));
         }
-        flat_label(785, 43, 43, 29, "Output", 13, SUBTLE);
-        let mut output = Choice::new(829, 43, 114, 29, None);
-        output.add_choice("Software SoundFont");
-        output.set_value(0);
-        output.emit(tx, Action::OutputChanged);
-        button(950, 43, 76, "Load SF2…", tx, Action::LoadFont);
-        let font = flat_label(793, 682, 228, 29, "Choose an SF2 file", 12, SUBTLE);
+        button(804, 43, 125, "Audio / MIDI…", tx, Action::Devices);
 
         flat_label(16, 85, 37, 25, "View", 13, SUBTLE);
         let mut add_track = button(232, 83, 68, "+ Add", tx, Action::AddTrack);
@@ -1026,27 +1025,7 @@ impl Ui {
         toggle_editor.add_choice("Split view|Full track view|Full piano roll|Track mixer");
         toggle_editor.set_value(0);
         toggle_editor.emit(tx, Action::ToggleEditor);
-        let mut audio_input = Choice::new(606, 5, 185, 24, None);
-        audio_input.add_choice("Audio input…");
-        audio_input.set_value(0);
-        audio_input.set_tooltip(
-            "Choose a microphone or audio-interface input, then press Record to capture a WAV take.",
-        );
-        audio_input.emit(tx, Action::AudioInputChanged);
-        // IMPROVEMENT: live input level, shown whenever an audio input is selected.
-        let mut input_level = fltk::misc::Progress::new(606, 30, 185, 5, None);
-        input_level.set_minimum(0.0);
-        input_level.set_maximum(100.0);
-        input_level.set_value(0.0);
-        input_level.set_color(Color::from_rgb(30, 34, 42));
-        input_level.set_selection_color(Color::from_rgb(70, 190, 110));
-        input_level.set_frame(fltk::enums::FrameType::FlatBox);
-        input_level.set_tooltip("Input level of the selected audio input");
-        let mut midi_input = Choice::new(797, 7, 168, 28, None);
-        midi_input.add_choice("MIDI input…");
-        midi_input.set_value(0);
-        midi_input.set_tooltip("Choose a MIDI input, then press Record.");
-        let mut metronome = fltk::button::ToggleButton::new(1030, 43, 116, 29, "Metronome");
+        let mut metronome = fltk::button::ToggleButton::new(945, 43, 116, 29, "Metronome");
         metronome.set_tooltip("Toggle the click or drum pattern, including during playback.");
         metronome.emit(tx, Action::MetronomeChanged);
         let mut rhythm = Choice::new(1049, 84, 115, 28, None);
@@ -1058,11 +1037,6 @@ impl Ui {
         record.set_label_color(Color::Red);
         record.set_tooltip("Start a new MIDI take. Press Stop to keep it.");
 
-        let mut audio_device = Choice::new(974, 7, 190, 29, None);
-        audio_device.add_choice("System default");
-        audio_device.set_value(0);
-        audio_device.set_tooltip("Audio destination for the software SoundFont synthesizer.");
-        audio_device.emit(tx, Action::OutputChanged);
         let mut piano_dock = button(1035, 631, 129, "Virtual piano", tx, Action::VirtualKeyboard);
         piano_dock.set_tooltip(
             "Open the piano. Its note keys stay playable in the main window when docked.",
@@ -1118,6 +1092,48 @@ impl Ui {
         mixer_scroll.set_linesize(1);
         mixer_scroll.set_callback(move |bar| tx.send(Action::ScrollMixer(bar.value() as usize)));
         win.end();
+        let mut devices = Window::new(180, 160, 556, 320, "Audio and MIDI");
+        devices.set_color(BG);
+        flat_label(18, 14, 520, 25, "Input devices", 16, TEXT);
+        flat_label(18, 48, 113, 28, "MIDI controller", 13, SUBTLE);
+        flat_label(18, 86, 113, 28, "Audio input", 13, SUBTLE);
+        flat_label(18, 142, 520, 25, "Playback", 16, TEXT);
+        flat_label(18, 176, 113, 28, "MIDI output", 13, SUBTLE);
+        flat_label(18, 214, 113, 28, "Audio output", 13, SUBTLE);
+        let mut output = Choice::new(137, 176, 399, 28, None);
+        output.add_choice("Software SoundFont");
+        output.set_value(0);
+        output.emit(tx, Action::OutputChanged);
+        button(137, 251, 93, "Load SF2…", tx, Action::LoadFont);
+        let font = flat_label(238, 251, 298, 29, "Choose an SF2 file", 12, SUBTLE);
+        let mut audio_input = Choice::new(137, 86, 399, 28, None);
+        audio_input.add_choice("Audio input…");
+        audio_input.set_value(0);
+        audio_input.set_tooltip(
+            "Choose a microphone or audio-interface input, then press Record to capture a WAV take.",
+        );
+        audio_input.emit(tx, Action::AudioInputChanged);
+        // IMPROVEMENT: live input level, shown whenever an audio input is selected.
+        let mut input_level = fltk::misc::Progress::new(137, 117, 399, 5, None);
+        input_level.set_minimum(0.0);
+        input_level.set_maximum(100.0);
+        input_level.set_value(0.0);
+        input_level.set_color(Color::from_rgb(30, 34, 42));
+        input_level.set_selection_color(Color::from_rgb(70, 190, 110));
+        input_level.set_frame(fltk::enums::FrameType::FlatBox);
+        input_level.set_tooltip("Input level of the selected audio input");
+        let mut midi_input = Choice::new(137, 48, 399, 28, None);
+        midi_input.add_choice("No MIDI controller");
+        midi_input.set_value(0);
+        midi_input.set_tooltip("Play or record with a MIDI keyboard or controller.");
+        midi_input.emit(tx, Action::MidiInputChanged);
+        let mut audio_device = Choice::new(137, 214, 399, 28, None);
+        audio_device.add_choice("System default");
+        audio_device.set_value(0);
+        audio_device.set_tooltip("Audio destination for the software SoundFont synthesizer.");
+        audio_device.emit(tx, Action::OutputChanged);
+        button(18, 279, 112, "Rescan devices", tx, Action::Refresh);
+        devices.end();
         // Keep controls at native size; only the editor expands across a wide window.
         let anchored: Vec<_> = (0..win.children())
             .filter_map(|i| win.child(i))
@@ -1139,10 +1155,8 @@ impl Ui {
         win.resize_callback(move |_, _, _, w, h| {
             for (widget, (x, y, width, height)) in &anchored {
                 let mut widget = widget.clone();
-                let right = *y == 7 && *x >= 797;
-                let px = if right { x + w - WIDTH } else { *x };
                 let py = if *y >= 631 { y + h - HEIGHT } else { *y };
-                widget.resize(px, py, if *y == 0 { w - 395 } else { *width }, *height);
+                widget.resize(*x, py, if *y == 0 { w } else { *width }, *height);
             }
             let mut grid = layout_grid.clone();
             let mut tracks = layout_tracks.clone();
@@ -1211,6 +1225,7 @@ impl Ui {
             output,
             audio_device,
             midi_input,
+            devices,
             audio_input,
             input_level,
             font,
@@ -1253,6 +1268,12 @@ impl Ui {
     }
 
     fn sync(&mut self, model: &mut Model) {
+        if self.keyboard.connected() || model.midi_monitor.is_some() {
+            if let Err(error) = connect_piano(self, model) {
+                self.keyboard.disconnect();
+                self.status.set_label(&error.to_string());
+            }
+        }
         let path = model
             .path
             .as_ref()
@@ -1676,7 +1697,7 @@ impl Ui {
         }
         model.inputs = recording::inputs().unwrap_or_default();
         self.midi_input.clear();
-        self.midi_input.add_choice("MIDI input…");
+        self.midi_input.add_choice("No MIDI controller");
         for device in &model.inputs {
             self.midi_input.add_choice(&menu_label(&device.name));
         }
@@ -1893,6 +1914,39 @@ fn connect_piano(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
         model.effects.clone(),
         device,
     )
+}
+
+fn connect_midi_input(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
+    ui.keyboard.release_controller();
+    model.midi_monitor = None;
+    let Some(port) = ui
+        .midi_input
+        .value()
+        .checked_sub(1)
+        .and_then(|index| model.inputs.get(index as usize))
+    else {
+        return Ok(());
+    };
+    match recording::Recording::start(&port.port) {
+        Ok(input) => {
+            ui.status.set_label(&format!("MIDI controller: {}", port.name));
+            model.midi_monitor = Some(input);
+            Ok(())
+        }
+        Err(error) => {
+            ui.midi_input.set_value(0);
+            Err(error)
+        }
+    }
+}
+
+fn poll_midi_input(ui: &Ui, model: &Model) {
+    if let Some(input) = &model.midi_monitor {
+        for (micros, bytes) in input.events() {
+            let time = input.origin() + std::time::Duration::from_micros(micros);
+            ui.keyboard.controller(bytes, time);
+        }
+    }
 }
 
 /// An audio-input menu entry: device name, ordinal among same-named devices, channels.
@@ -2348,6 +2402,7 @@ fn apply(
                 | Action::ScrollMixer(..)
                 | Action::ResizeScrollbars
                 | Action::VirtualKeyboard
+                | Action::Devices
                 | Action::MetronomeChanged
                 | Action::OutputChanged
                 | Action::View
@@ -2358,6 +2413,8 @@ fn apply(
         return Err("Press Stop to finish the take first.".into());
     }
     match action {
+        Action::Devices => ui.devices.show(),
+        Action::MidiInputChanged => connect_midi_input(ui, model)?,
         Action::CountIn(beats) => {
             model.count_beats = beats;
             ui.status.set_label(if beats == 0 {
@@ -3432,7 +3489,8 @@ fn apply(
                 ui.status.set_label("SoundFont loaded.");
                 // Loading a font selects software output; the piano follows it.
                 model.midi_out = None;
-                if ui.keyboard.connected() {
+                if ui.keyboard.connected() || model.midi_monitor.is_some() {
+                    ui.keyboard.disconnect();
                     if let Err(error) = connect_piano(ui, model) {
                         ui.keyboard.disconnect();
                         ui.status
@@ -3566,7 +3624,9 @@ fn apply(
             // Reopen ports after a rescan: a replugged device needs a fresh connection.
             ui.keyboard.disconnect();
             model.midi_out = None;
+            model.midi_monitor = None;
             ui.refresh_outputs(model);
+            connect_midi_input(ui, model)?;
         }
         Action::Jump(direction) => {
             let duration = model.song.timeline().duration;
@@ -3724,11 +3784,6 @@ fn apply(
                         .into(),
                 );
             }
-            let port = ui
-                .midi_input
-                .value()
-                .checked_sub(1)
-                .and_then(|index| model.inputs.get(index as usize));
             // MIDI overdubs land on a selected MIDI track; audio on a selected audio track.
             let target = (into_track && !selected_audio).then_some(model.track);
             let audio_target = (into_track && selected_audio).then_some(model.track);
@@ -3741,18 +3796,12 @@ fn apply(
             };
             let record_tick = clock(offset);
             let lead = model.song.beat_micros_at(record_tick) * u64::from(model.count_beats);
-            let has_port = port.is_some();
-            let recording = if let Some(port) = port {
-                recording::Recording::start(&port.port)?
-            } else if audio_choice.is_some() {
-                // Audio only: an idle clock drives the count-in, playhead and backing.
-                recording::Recording::virtual_piano().0
-            } else {
+            let has_port = model.midi_monitor.is_some();
+            poll_midi_input(ui, model);
+            if !has_port && audio_choice.is_none() {
                 apply(Action::VirtualKeyboard, ui, model, background)?;
-                let (recording, capture) = recording::Recording::virtual_piano();
-                ui.keyboard.capture(Some(capture));
-                recording
-            };
+            }
+            let (recording, capture) = recording::Recording::virtual_piano();
             let recorder = match &audio_choice {
                 Some((name, ordinal, routing)) => {
                     // The take reopens the device, so release the level meter first.
@@ -3777,6 +3826,9 @@ fn apply(
                 None => None,
             };
             let audio_only = !has_port && recorder.is_some();
+            if !audio_only {
+                ui.keyboard.capture(Some(capture));
+            }
             model.audio_recorder = recorder;
             model.record_audio_target = audio_target;
             model.playback = None;
@@ -3839,7 +3891,8 @@ fn apply(
                 // Release the MIDI port so other programs can use it.
                 model.midi_out = None;
             }
-            if ui.keyboard.connected() {
+            if ui.keyboard.connected() || model.midi_monitor.is_some() {
+                ui.keyboard.disconnect();
                 // Follow the new output; a failure leaves the piano silent, not the UI stuck.
                 if let Err(error) = connect_piano(ui, model) {
                     ui.keyboard.disconnect();
@@ -3866,10 +3919,13 @@ fn apply(
                 ui.last_stop = Some(now);
             }
             if let Some(recording) = model.recording.take() {
+                poll_midi_input(ui, model);
                 ui.keyboard.capture(None);
                 model.playback = None;
                 let (duration, mut events, dropped) =
                     recording.finish(std::mem::take(&mut model.captured));
+                // Controller callbacks and virtual keys share a take, but may reach the UI out of order.
+                events.sort_by_key(|event| event.0);
                 let lead = model.record_lead;
                 let audio = finish_audio_take(model);
                 model.record_lead = 0;
@@ -4744,7 +4800,12 @@ fn main() {
     install_space_shortcut(&ui, send);
     ui.win.show();
     while ui.win.shown() {
-        let _ = app::wait_for(0.05);
+        let interval = if model.borrow().midi_monitor.is_some() {
+            0.005
+        } else {
+            0.05
+        };
+        let _ = app::wait_for(interval);
         while let Some(action) = receive.recv() {
             // Native dialogs can dispatch window events. Grid drawing uses try_borrow while an action runs.
             let mut model = model.borrow_mut();
@@ -4768,6 +4829,7 @@ fn main() {
             }
         }
         let mut model = model.borrow_mut();
+        poll_midi_input(&ui, &model);
         while let Ok(message) = messages.try_recv() {
             model.export_in_progress = false;
             match message {

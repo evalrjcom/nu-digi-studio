@@ -60,6 +60,10 @@ struct State {
     sink: Option<Sink>,
     capture: Option<crate::recording::Capture>,
     docked: bool,
+    patch: [u8; 5],
+    external: std::collections::BTreeSet<u8>,
+    controllers: std::collections::BTreeSet<u8>,
+    bent: bool,
 }
 
 impl State {
@@ -100,6 +104,56 @@ impl State {
                 capture.send(note.bytes);
             }
         }
+    }
+
+    fn controller(&mut self, mut bytes: [u8; 3], time: std::time::Instant) {
+        let kind = bytes[0] & 0xf0;
+        bytes[0] = kind | self.channel;
+        match kind {
+            0x90 if bytes[2] != 0 => {
+                self.external.insert(bytes[1]);
+            }
+            0x80 | 0x90 => {
+                self.external.remove(&bytes[1]);
+            }
+            0xb0 if matches!(bytes[1], 1 | 33 | 64 | 66) => {
+                if bytes[2] == 0 {
+                    self.controllers.remove(&bytes[1]);
+                } else {
+                    self.controllers.insert(bytes[1]);
+                }
+            }
+            0xe0 => self.bent = bytes[1..] != [0, 64],
+            _ => {}
+        }
+        if let Some(sink) = &self.sink {
+            sink.send(song::Packet {
+                track: 0,
+                micros: 0,
+                bytes,
+                len: if matches!(kind, 0xc0 | 0xd0) { 2 } else { 3 },
+            });
+        }
+        if let Some(capture) = &self.capture {
+            capture.send_at(time, bytes);
+        }
+    }
+
+    fn release_external(&mut self) {
+        if let Some(sink) = &self.sink {
+            for key in std::mem::take(&mut self.external) {
+                sink.send(packet(self.channel, 0x80, key, 0, 3));
+            }
+            for cc in std::mem::take(&mut self.controllers) {
+                sink.send(packet(self.channel, 0xb0, cc, 0, 3));
+            }
+            if self.bent {
+                sink.send(packet(self.channel, 0xe0, 0, 64, 3));
+            }
+        }
+        self.external.clear();
+        self.controllers.clear();
+        self.bent = false;
     }
 
     fn handle_keys(&mut self, event: Event, allow_press: bool) -> bool {
@@ -165,7 +219,7 @@ pub(super) struct Keyboard {
 
 impl Keyboard {
     pub fn new(tx: app::Sender<Action>) -> Self {
-        let mut window = Window::new(140, 160, 720, 222, "Virtual piano");
+        let mut window = Window::new(140, 160, 720, 280, "Virtual piano");
         window.set_color(BG);
         flat_label(
             14,
@@ -326,6 +380,37 @@ impl Keyboard {
             drop(state);
             dock_window.hide();
         });
+        flat_label(14, 212, 85, 25, "Pitch bend", 13, SUBTLE);
+        let mut pitch = fltk::valuator::HorNiceSlider::new(100, 212, 180, 25, None);
+        pitch.set_bounds(-8192., 8191.);
+        pitch.set_step(1., 1);
+        pitch.set_value(0.);
+        pitch.set_tooltip("Pitch bend. Use Center to reset.");
+        let shared = state.clone();
+        pitch.set_callback(move |slider| {
+            let bend = slider.value() as i32 + 8192;
+            shared.borrow_mut().controller(
+                [0xe0, (bend & 127) as u8, (bend >> 7) as u8],
+                std::time::Instant::now(),
+            );
+        });
+        let mut center = Button::new(290, 212, 65, 25, "Center");
+        center.set_callback(move |_| {
+            pitch.set_value(0.);
+            pitch.do_callback();
+        });
+        flat_label(377, 212, 92, 25, "Modulation", 13, SUBTLE);
+        let mut modulation = fltk::valuator::HorNiceSlider::new(473, 212, 233, 25, None);
+        modulation.set_bounds(0., 127.);
+        modulation.set_step(1., 1);
+        modulation.set_tooltip("Modulation wheel (MIDI CC1)");
+        let shared = state.clone();
+        modulation.set_callback(move |slider| {
+            shared.borrow_mut().controller(
+                [0xb0, 1, slider.value() as u8],
+                std::time::Instant::now(),
+            );
+        });
         window.end();
         Self {
             window,
@@ -358,6 +443,14 @@ impl Keyboard {
         self.chord.redraw();
     }
 
+    pub fn controller(&self, bytes: [u8; 3], time: std::time::Instant) {
+        self.state.borrow_mut().controller(bytes, time);
+    }
+
+    pub fn release_controller(&self) {
+        self.state.borrow_mut().release_external();
+    }
+
     /// True while the piano has somewhere to send notes.
     pub fn connected(&self) -> bool {
         self.state.borrow().sink.is_some()
@@ -367,6 +460,7 @@ impl Keyboard {
     pub fn disconnect(&mut self) {
         let mut state = self.state.borrow_mut();
         state.release();
+        state.release_external();
         state.sink = None;
     }
 
@@ -381,9 +475,17 @@ impl Keyboard {
         device: Option<&audio::SoundDevice>,
     ) -> song::Result<()> {
         let channel = track.channel;
+        let patch = [
+            track.setting(Some(0)),
+            track.setting(Some(32)),
+            track.setting(Some(7)),
+            track.setting(Some(10)),
+            track.setting(None),
+        ];
         let unchanged = {
             let state = self.state.borrow();
             state.channel == channel
+                && state.patch == patch
                 && state
                     .sink
                     .as_ref()
@@ -423,18 +525,16 @@ impl Keyboard {
                     .into())
             }
         };
-        for (cc, value) in [
-            (0, track.setting(Some(0))),
-            (7, track.setting(Some(7))),
-            (10, track.setting(Some(10))),
-        ] {
+        let mut state = self.state.borrow_mut();
+        // Release the old route before applying the new instrument on shared MIDI outputs.
+        state.release();
+        state.release_external();
+        for (cc, value) in [0, 32, 7, 10].into_iter().zip(patch) {
             sink.send(packet(channel, 0xb0, cc, value, 3));
         }
-        sink.send(packet(channel, 0xc0, track.setting(None), 0, 2));
-        let mut state = self.state.borrow_mut();
-        // Notes held on the old route must not hang there.
-        state.release();
+        sink.send(packet(channel, 0xc0, patch[4], 0, 2));
         state.channel = channel;
+        state.patch = patch;
         state.sink = Some(sink);
         Ok(())
     }
@@ -450,6 +550,37 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_captures_pitch_bend_and_modulation_on_selected_channel() {
+        let (recording, capture) = crate::recording::Recording::virtual_piano();
+        let mut state = State {
+            channel: 2,
+            capture: Some(capture),
+            ..State::default()
+        };
+        let time = recording.origin();
+        state.controller([0xe8, 127, 127], time);
+        state.controller([0xb8, 1, 96], time);
+        state.controller([0x98, 60, 90], time);
+        assert!(state.bent);
+        assert!(state.controllers.contains(&1));
+        assert!(state.external.contains(&60));
+        state.controller([0x98, 60, 0], time);
+        assert!(state.external.is_empty());
+        state.release_external();
+        assert!(!state.bent);
+        assert!(state.controllers.is_empty());
+        assert_eq!(
+            recording.events().collect::<Vec<_>>(),
+            [
+                (0, [0xe2, 127, 127]),
+                (0, [0xb2, 1, 96]),
+                (0, [0x92, 60, 90]),
+                (0, [0x92, 60, 0]),
+            ]
+        );
+    }
 
     #[test]
     fn live_chord_combines_mouse_and_keyboard_and_clears_on_release() {

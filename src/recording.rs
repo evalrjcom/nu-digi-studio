@@ -56,10 +56,12 @@ pub struct Capture {
 }
 impl Capture {
     pub fn send(&self, bytes: [u8; 3]) {
-        if let Err(mpsc::TrySendError::Full(_)) = self
-            .send
-            .try_send((self.started.elapsed().as_micros() as u64, bytes))
-        {
+        self.send_at(Instant::now(), bytes);
+    }
+
+    pub fn send_at(&self, time: Instant, bytes: [u8; 3]) {
+        let micros = time.saturating_duration_since(self.started).as_micros() as u64;
+        if let Err(mpsc::TrySendError::Full(_)) = self.send.try_send((micros, bytes)) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -127,8 +129,12 @@ impl Recording {
         self.started.elapsed().as_micros() as u64
     }
 
+    pub fn events(&self) -> impl Iterator<Item = (u64, [u8; 3])> + '_ {
+        self.received.try_iter()
+    }
+
     pub fn drain(&self, into: &mut Vec<(u64, [u8; 3])>) {
-        into.extend(self.received.try_iter());
+        into.extend(self.events());
     }
 
     pub fn finish(self, mut events: Vec<(u64, [u8; 3])>) -> (u64, Vec<(u64, [u8; 3])>, usize) {
