@@ -84,6 +84,8 @@ enum Action {
     ConvertAccompaniment,
 
     SelectNotes(GridPoint, GridPoint),
+    PickNote(GridPoint),
+    EditNoteAt(GridPoint),
     ToggleNote(GridPoint),
     GroupVelocity,
     SavePattern,
@@ -808,8 +810,8 @@ impl Ui {
         button(
             16,
             633,
-            215,
-            "SoundFont presets…",
+            100,
+            "Presets…",
             tx,
             Action::BrowsePresets,
         );
@@ -875,6 +877,11 @@ impl Ui {
             }
         });
         let handle_model = Rc::clone(model);
+        let mut note_tool = Choice::new(124, 633, 107, 26, None);
+        note_tool.add_choice("Select|Pencil");
+        note_tool.set_value(0);
+        note_tool.set_tooltip("Select or move notes, or use Pencil to draw new notes.");
+        let active_tool = note_tool.clone();
         let mut drag = None;
         grid.handle(move |frame, event| {
             if let Ok(m) = handle_model.try_borrow() {
@@ -893,20 +900,26 @@ impl Ui {
                     if app::event_mouse_button() == MouseButton::Right {
                         tx.send(Action::Grid(point, true));
                     } else if app::event_mouse_button() == MouseButton::Left {
-                        if app::event_state().contains(fltk::enums::Shortcut::Ctrl) {
+                        let modifiers = app::event_state();
+                        if modifiers.contains(Shortcut::Ctrl) {
                             tx.send(Action::ToggleNote(point));
+                        } else if app::event_clicks() {
+                            drag = None;
+                            tx.send(Action::EditNoteAt(point));
                         } else {
-                            drag = Some((
-                                point,
-                                app::event_state().contains(fltk::enums::Shortcut::Shift),
-                            ));
+                            let pencil = active_tool.value() == 1;
+                            let hit = handle_model
+                                .try_borrow()
+                                .is_ok_and(|model| model.hit(point).is_some());
+                            let select = modifiers.contains(Shortcut::Shift) || (!pencil && !hit);
+                            drag = Some((point, select, pencil));
                         }
                     }
                     true
                 }
                 Event::Drag => drag.is_some(),
                 Event::Released => {
-                    if let Some((start, select)) = drag.take() {
+                    if let Some((start, select, pencil)) = drag.take() {
                         if let Some(end) = point() {
                             if select {
                                 tx.send(Action::SelectNotes(start, end));
@@ -914,7 +927,11 @@ impl Ui {
                                 && start.tick.abs_diff(end.tick)
                                     < handle_model.try_borrow().map_or(1, |model| model.step)
                             {
-                                tx.send(Action::Grid(start, false));
+                                tx.send(if pencil {
+                                    Action::Grid(start, false)
+                                } else {
+                                    Action::PickNote(start)
+                                });
                             } else {
                                 tx.send(Action::MoveNote(start, end));
                             }
@@ -1004,6 +1021,7 @@ impl Ui {
         );
 
         let piano_tools = vec![
+            note_tool.as_base_widget(),
             pitch_label.as_base_widget(),
             pitch.as_base_widget(),
             snap_label.as_base_widget(),
@@ -4007,6 +4025,52 @@ fn apply(
                 model.selected = None;
                 model.note_group.clear();
                 model.fit_pitch();
+            }
+        }
+        Action::PickNote(point) => {
+            model.note_group.clear();
+            model.selected = model.hit(point);
+        }
+        Action::EditNoteAt(point) => {
+            if let Some(note) = model.hit(point) {
+                model.note_group.clear();
+                model.selected = Some(note);
+                let default = format!(
+                    "{} {} {} {}",
+                    note.start,
+                    note.key,
+                    note.end - note.start,
+                    note.velocity
+                );
+                if let Some(input) =
+                    dialog::input_default("Start tick, MIDI key, length, velocity", &default)
+                {
+                    let values = input
+                        .split_whitespace()
+                        .map(str::parse::<u64>)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let [start, key, length, velocity] = values.as_slice() else {
+                        return Err("Enter four whole numbers.".into());
+                    };
+                    if *start > i64::MAX as u64
+                        || *key > 127
+                        || !(1..=0x0fff_ffff).contains(length)
+                        || !(1..=127).contains(velocity)
+                    {
+                        return Err("Invalid note start, key, length, or velocity.".into());
+                    }
+                    update_note(
+                        model,
+                        note,
+                        Note {
+                            start: *start,
+                            end: start + length,
+                            key: *key as u8,
+                            velocity: *velocity as u8,
+                            ..note
+                        },
+                    )?;
+                }
             }
         }
         Action::SelectNotes(a, b) => {
