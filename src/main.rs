@@ -1842,12 +1842,12 @@ fn midi_connection(model: &mut Model, index: usize) -> song::Result<audio::Share
     Ok(connection)
 }
 
-/// Where the virtual piano sounds: the selected MIDI output, else the SoundFont, else
-/// Windows' built-in GS Wavetable Synth. The fallback changes only the piano's route,
-/// not the playback output, so WAV-only projects keep playing through software audio.
 /// A piano output plus, when the GS fallback was chosen, a note to show the user.
 type PianoRoute = (Option<(String, audio::SharedMidiOut)>, Option<String>);
 
+/// Where the virtual piano sounds: the selected MIDI output, else the SoundFont, else
+/// Windows' built-in GS Wavetable Synth. The fallback changes only the piano's route,
+/// not the playback output, so WAV-only projects keep playing through software audio.
 fn piano_route(ui: &mut Ui, model: &mut Model) -> song::Result<PianoRoute> {
     let index = match ui.output.value().checked_sub(1) {
         Some(index) => index as usize,
@@ -3274,6 +3274,12 @@ fn apply(
         Action::FocusCell(index, col) => {
             model.column = col;
             return apply(Action::Lane(index, false), ui, model, background);
+        }
+        // A queued click may refer to a track removed by an earlier action in the batch.
+        Action::MixerValue(index, ..) | Action::Cell(index, _) | Action::Step(index, ..)
+            if index >= model.song.tracks.len() =>
+        {
+            return Ok(true);
         }
         Action::Cell(index, 3) => {
             apply(Action::Lane(index, false), ui, model, background)?;

@@ -622,6 +622,8 @@ pub fn show() -> Option<Song> {
     window.end();
     window.show();
     while window.shown() && app::wait() {}
+    // Free the modal and its widgets; each New Song used to leak one window.
+    Window::delete(window);
     result.take()
 }
 

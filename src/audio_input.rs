@@ -398,13 +398,15 @@ impl Feed {
             let first = (now - buffered).clamp(i128::from(i64::MIN + 1), i128::from(i64::MAX));
             shared.first_sample.store(first as i64, Ordering::Relaxed);
         }
+        // Meter only the routed channels, matching InputMeter and the recorded file.
+        let (first, width) = (self.routing.first(), self.routing.width());
         let peak = data
-            .iter()
+            .chunks_exact(self.channels)
+            .flat_map(|frame| &frame[first..first + width])
             .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
         if peak > f32::from_bits(shared.peak.load(Ordering::Relaxed)) {
             shared.peak.store(peak.to_bits(), Ordering::Relaxed);
         }
-        let width = self.routing.width();
         let mut rest = data;
         while rest.len() >= self.channels {
             let Some(mut buffer) = self.current.take().or_else(|| self.free_rx.try_recv().ok())
@@ -858,6 +860,17 @@ mod tests {
         assert_eq!(full.try_recv().unwrap(), vec![0.1, -0.5, 0.3, 0.2]);
         drop(feed);
         assert_eq!(full.try_recv().unwrap(), vec![0.4]);
+    }
+
+    #[test]
+    fn feed_peak_ignores_unrouted_channels() {
+        // Routing::Mono(1) records the second channel; a hot first channel must not show.
+        let (mut feed, _full) = feed(2, 4);
+        feed.push(&[0.9, 0.2, -1.0, 0.1]);
+        assert_eq!(
+            f32::from_bits(feed.shared.peak.load(Ordering::Relaxed)),
+            0.2
+        );
     }
 
     #[test]

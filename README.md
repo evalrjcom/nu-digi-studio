@@ -1,4 +1,4 @@
-# Nu-Digi-Studio 0.9.10
+# Nu-Digi-Studio 0.9.11
 
 Nu-Digi-Studio is a lightweight desktop MIDI and audio studio in Rust and FLTK. Arrange MIDI and WAV clips, audition instruments on a virtual piano, and export a stereo mix. You can also route the arrangement to an external MIDI device.
 
