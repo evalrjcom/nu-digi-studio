@@ -48,11 +48,13 @@ jobs:
           rustup component add rustfmt clippy
           rustc --version
           cmake --version
-      - name: Work around fltk-sys static-CRT CMake bug
+      - name: Build bundled FLTK with the static MSVC runtime
         if: matrix.rustflags != ''
         shell: bash
-        # cfltk sets CMAKE_MSVC_RUNTIME_LIBRARY to "MultiThreaded$<$<CONFIG:Release>:Release>",
-        # which expands to the invalid "MultiThreadedRelease". The static CRT is "MultiThreaded".
+        # fltk-sys 1.5.22 under crt-static still compiles FLTK for the DLL runtime (/MD):
+        # cfltk sets the invalid "MultiThreadedRelease", and FLTK's options.cmake then
+        # forces "...DLL" (FLTK_MSVC_RUNTIME_DLL defaults ON). Rust's crt-static always
+        # links the release static CRT (libcmt), so pin both to "MultiThreaded" (/MT).
         run: |
           cargo fetch --locked
           cargo metadata --locked --format-version 1 > metadata.json
@@ -60,13 +62,21 @@ jobs:
           import json, pathlib
           meta = json.load(open("metadata.json", encoding="utf-8"))
           package = next(p for p in meta["packages"] if p["name"] == "fltk-sys")
-          lists = pathlib.Path(package["manifest_path"]).parent / "cfltk" / "CMakeLists.txt"
-          text = lists.read_text(encoding="utf-8")
-          bad = 'MultiThreaded$<$<CONFIG:Release>:Release>'
-          if bad in text:
-              lists.write_text(text.replace(bad, "MultiThreaded"), encoding="utf-8")
-          assert 'CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")' in lists.read_text(encoding="utf-8"), lists
-          print("Patched", lists)
+          root = pathlib.Path(package["manifest_path"]).parent / "cfltk"
+          edits = {
+              root / "CMakeLists.txt": ["MultiThreaded$<$<CONFIG:Release>:Release>"],
+              root / "fltk" / "CMake" / "options.cmake": [
+                  "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL",
+                  "MultiThreaded$<$<CONFIG:Debug>:Debug>",
+              ],
+          }
+          for path, values in edits.items():
+              text = path.read_text(encoding="utf-8")
+              for value in values:
+                  text = text.replace(f'"{value}"', '"MultiThreaded"')
+              path.write_text(text, encoding="utf-8")
+              assert "CONFIG:" not in text.split("CMAKE_MSVC_RUNTIME_LIBRARY", 1)[1].split(")", 1)[0], path
+              print("Pinned static runtime in", path)
           PY
           rm metadata.json
       - run: cargo fmt --check
