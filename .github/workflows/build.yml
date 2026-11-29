@@ -58,14 +58,14 @@ jobs:
           cargo metadata --locked --format-version 1 > metadata.json
           python - <<'PY'
           import json, pathlib
-          meta = json.load(open("metadata.json"))
+          meta = json.load(open("metadata.json", encoding="utf-8"))
           package = next(p for p in meta["packages"] if p["name"] == "fltk-sys")
           lists = pathlib.Path(package["manifest_path"]).parent / "cfltk" / "CMakeLists.txt"
-          text = lists.read_text()
+          text = lists.read_text(encoding="utf-8")
           bad = 'MultiThreaded$<$<CONFIG:Release>:Release>'
           if bad in text:
-              lists.write_text(text.replace(bad, "MultiThreaded"))
-          assert 'CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")' in lists.read_text(), lists
+              lists.write_text(text.replace(bad, "MultiThreaded"), encoding="utf-8")
+          assert 'CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")' in lists.read_text(encoding="utf-8"), lists
           print("Patched", lists)
           PY
           rm metadata.json
