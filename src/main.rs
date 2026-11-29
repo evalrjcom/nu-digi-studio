@@ -161,6 +161,7 @@ enum Action {
     SnapNote,
     Grid(GridPoint, bool),
     MoveNote(GridPoint, GridPoint),
+    ResizeNote(Note, bool, GridPoint, GridPoint),
 }
 
 struct Pattern {
@@ -883,6 +884,8 @@ impl Ui {
         note_tool.set_tooltip("Select or move notes, or use Pencil to draw new notes.");
         let active_tool = note_tool.clone();
         let mut drag = None;
+        let mut dragged = false;
+        let mut cursor_window = win.clone();
         grid.handle(move |frame, event| {
             if let Ok(m) = handle_model.try_borrow() {
                 if track_view::seek_ruler(frame, &m, event, roll_gutter(&m), tx) {
@@ -893,8 +896,27 @@ impl Ui {
                 let model = handle_model.try_borrow().ok()?;
                 grid_point(frame, &model, app::event_x(), app::event_y())
             };
+            let edge = |point| {
+                let model = handle_model.try_borrow().ok()?;
+                note_edge(frame, &model, point, app::event_x())
+            };
             match event {
+                Event::Move => {
+                    let cursor = if point().and_then(edge).is_some() {
+                        fltk::enums::Cursor::WE
+                    } else {
+                        fltk::enums::Cursor::Default
+                    };
+                    cursor_window.set_cursor(cursor);
+                    true
+                }
+                Event::Leave => {
+                    cursor_window.set_cursor(fltk::enums::Cursor::Default);
+                    true
+                }
                 Event::Push => {
+                    drag = None;
+                    dragged = false;
                     let Some(point) = point() else { return false };
                     let _ = frame.take_focus();
                     if app::event_mouse_button() == MouseButton::Right {
@@ -912,21 +934,28 @@ impl Ui {
                                 .try_borrow()
                                 .is_ok_and(|model| model.hit(point).is_some());
                             let select = modifiers.contains(Shortcut::Shift) || (!pencil && !hit);
-                            drag = Some((point, select, pencil));
+                            let resize = if modifiers.contains(Shortcut::Shift) {
+                                None
+                            } else {
+                                edge(point)
+                            };
+                            drag = Some((point, select, pencil, resize));
                         }
                     }
                     true
                 }
-                Event::Drag => drag.is_some(),
+                Event::Drag => {
+                    dragged |= drag.is_some();
+                    drag.is_some()
+                }
                 Event::Released => {
-                    if let Some((start, select, pencil)) = drag.take() {
+                    if let Some((start, select, pencil, resize)) = drag.take() {
                         if let Some(end) = point() {
-                            if select {
+                            if let Some((note, left)) = resize.filter(|_| dragged) {
+                                tx.send(Action::ResizeNote(note, left, start, end));
+                            } else if select {
                                 tx.send(Action::SelectNotes(start, end));
-                            } else if start.key == end.key
-                                && start.tick.abs_diff(end.tick)
-                                    < handle_model.try_borrow().map_or(1, |model| model.step)
-                            {
+                            } else if !dragged || (start.key == end.key && start.tick == end.tick) {
                                 tx.send(if pencil {
                                     Action::Grid(start, false)
                                 } else {
@@ -1904,6 +1933,31 @@ fn grid_point(grid: &Frame, model: &Model, x: i32, y: i32) -> Option<GridPoint> 
     Some(GridPoint {
         tick: model.view_beat * ppq + x as u64 * BEATS * ppq / width as u64,
         key: model.high_key - (((y + 1) * ROWS - 1) / height) as u8,
+    })
+}
+
+fn note_edge(grid: &Frame, model: &Model, point: GridPoint, x: i32) -> Option<(Note, bool)> {
+    let width = u64::try_from(grid.w() - roll_gutter(model)).ok()?;
+    let first = model.view_beat * u64::from(model.song.ppq);
+    let span = BEATS * u64::from(model.song.ppq);
+    let last = first + span;
+    let pixel = |tick: Tick| {
+        grid.x() + roll_gutter(model) + ((tick.clamp(first, last) - first) * width / span) as i32
+    };
+    model.notes.iter().rev().find_map(|&note| {
+        if note.key != point.key || note.start >= last || note.end <= first {
+            return None;
+        }
+        let left = pixel(note.start);
+        let right = pixel(note.end);
+        let handle = ((right - left) / 3).clamp(1, 5) as u32;
+        if note.start >= first && x.abs_diff(left) <= handle && x <= right {
+            Some((note, true))
+        } else if note.end <= last && x.abs_diff(right) <= handle && x >= left {
+            Some((note, false))
+        } else {
+            None
+        }
     })
 }
 
@@ -4237,6 +4291,26 @@ fn apply(
                 }
             }
         }
+        Action::ResizeNote(note, left, from, to) => {
+            if from.tick != to.tick && model.notes.contains(&note) {
+                let edge = if left { note.start } else { note.end };
+                let target = edge.saturating_add_signed(to.tick as i64 - from.tick as i64);
+                let target = target.saturating_add(model.step / 2) / model.step * model.step;
+                let changed = if left {
+                    Note {
+                        start: target.min(note.end.saturating_sub(1)),
+                        ..note
+                    }
+                } else {
+                    Note {
+                        end: target.max(note.start.saturating_add(1)),
+                        ..note
+                    }
+                };
+                update_note(model, note, changed)?;
+                model.note_group.clear();
+            }
+        }
         Action::MoveNote(from, to) => {
             if let Some(anchor) = model.hit(from) {
                 let notes = if model.note_group.contains(&anchor.on) {
@@ -4249,7 +4323,11 @@ fn apply(
                 let target = anchor
                     .start
                     .saturating_add_signed(to.tick as i64 - from.tick as i64);
-                let target = (target.saturating_add(model.step / 2)) / model.step * model.step;
+                let target = if from.tick == to.tick {
+                    anchor.start
+                } else {
+                    target.saturating_add(model.step / 2) / model.step * model.step
+                };
                 let delta = i128::from(target) - i128::from(anchor.start);
                 let pitch = i16::from(to.key) - i16::from(from.key);
                 let moved = notes
