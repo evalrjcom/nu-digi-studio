@@ -406,10 +406,9 @@ impl Keyboard {
         modulation.set_tooltip("Modulation wheel (MIDI CC1)");
         let shared = state.clone();
         modulation.set_callback(move |slider| {
-            shared.borrow_mut().controller(
-                [0xb0, 1, slider.value() as u8],
-                std::time::Instant::now(),
-            );
+            shared
+                .borrow_mut()
+                .controller([0xb0, 1, slider.value() as u8], std::time::Instant::now());
         });
         window.end();
         Self {

@@ -1929,7 +1929,8 @@ fn connect_midi_input(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
     };
     match recording::Recording::start(&port.port) {
         Ok(input) => {
-            ui.status.set_label(&format!("MIDI controller: {}", port.name));
+            ui.status
+                .set_label(&format!("MIDI controller: {}", port.name));
             model.midi_monitor = Some(input);
             Ok(())
         }
