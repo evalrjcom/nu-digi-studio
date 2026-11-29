@@ -664,7 +664,9 @@ impl Playback {
                             // from the completed iteration before restarting MIDI at zero.
                             for packet in loop_tail(&timeline, index) {
                                 active[usize::from(packet.bytes[0] & 15)] = true;
-                                if let Err(err) = send_midi(&connection, &packet.bytes[..packet.len]) {
+                                if let Err(err) =
+                                    send_midi(&connection, &packet.bytes[..packet.len])
+                                {
                                     let _ = error_tx.send(err.to_string());
                                     break 'play;
                                 }

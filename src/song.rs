@@ -993,7 +993,9 @@ impl Song {
     pub fn into_import_tracks(self, ppq: u16) -> Result<Vec<Track>> {
         let scale = |tick: Tick| -> Result<Tick> {
             let source = u128::from(self.ppq);
-            Ok(Tick::try_from((u128::from(tick) * u128::from(ppq) + source / 2) / source)?)
+            Ok(Tick::try_from(
+                (u128::from(tick) * u128::from(ppq) + source / 2) / source,
+            )?)
         };
         let mut tracks = self.tracks;
         for track in &mut tracks {
@@ -1397,7 +1399,8 @@ mod tests {
         source.ppq = 480;
         let mut lead = Track::default();
         lead.add_note(480, 960, 60, 90);
-        lead.events.push((0, Event::Meta(MetaMessage::Tempo(600_000.into()))));
+        lead.events
+            .push((0, Event::Meta(MetaMessage::Tempo(600_000.into()))));
         let mut bass = Track::default();
         bass.add_note(0, 1, 36, 95);
         source.tracks = vec![Track::default(), lead, bass];

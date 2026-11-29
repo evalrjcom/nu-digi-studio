@@ -2683,7 +2683,8 @@ fn apply(
             model.mixer = false;
             model.track_scroll = model.track;
             model.fit_pitch();
-            ui.status.set_label(&format!("Imported {count} MIDI tracks at project start."));
+            ui.status
+                .set_label(&format!("Imported {count} MIDI tracks at project start."));
         }
         Action::ImportWave | Action::ImportOrcPool => {
             let pool = matches!(action, Action::ImportOrcPool);
@@ -4511,8 +4512,8 @@ fn moved_notes(model: &Model, from: GridPoint, to: GridPoint) -> song::Result<Ve
     } else {
         vec![anchor]
     };
-    let delta = i128::from(dragged_tick(anchor.start, from, to, model.step))
-        - i128::from(anchor.start);
+    let delta =
+        i128::from(dragged_tick(anchor.start, from, to, model.step)) - i128::from(anchor.start);
     let pitch = i16::from(to.key) - i16::from(from.key);
     let mut moved = Vec::with_capacity(notes.len());
     for note in notes {
@@ -4538,22 +4539,13 @@ mod piano_drag_tests {
     fn note_edges_snap_and_preserve_the_opposite_end() {
         let mut track = song::Track::default();
         let note = track.add_note(120, 480, 64, 90);
-        let from = GridPoint {
-            tick: 120,
-            key: 64,
-        };
-        let to = GridPoint {
-            tick: 241,
-            key: 68,
-        };
+        let from = GridPoint { tick: 120, key: 64 };
+        let to = GridPoint { tick: 241, key: 68 };
         let left = resized_note(note, true, from, to, 120);
         assert_eq!((left.start, left.end, left.key), (240, 480, 64));
         let right = resized_note(note, false, from, to, 120);
         assert_eq!((right.start, right.end), (120, 600));
-        let far = GridPoint {
-            tick: 900,
-            key: 64,
-        };
+        let far = GridPoint { tick: 900, key: 64 };
         assert_eq!(resized_note(note, true, from, far, 120).start, 479);
         let beginning = GridPoint { tick: 0, key: 64 };
         assert_eq!(resized_note(note, true, far, beginning, 120).start, 0);

@@ -112,7 +112,10 @@ fn build_lane(clips: &[Clip], clock: &dyn Fn(u64) -> Tick, pool: &mut Vec<i16>) 
         .iter()
         .map(|clip| {
             // Use the same tick-to-time range as playback, including late clips.
-            (micros_frames(crate::tick_time(clock, clip.start, u64::MAX)), clip)
+            (
+                micros_frames(crate::tick_time(clock, clip.start, u64::MAX)),
+                clip,
+            )
         })
         .collect();
     ordered.sort_by_key(|&(at, _)| at);
