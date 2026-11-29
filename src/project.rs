@@ -5,7 +5,7 @@ use crate::{
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -121,10 +121,24 @@ pub fn open(path: &Path) -> Result<Song> {
     open_with(path, &mut |_| true)
 }
 
+/// Stable fingerprint of a project's external audio set, so remembered trust applies
+/// only while the project reads the same outside files (FNV-1a, 64-bit).
+pub fn fingerprint(paths: &[PathBuf]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in paths
+        .iter()
+        .flat_map(|path| path.as_os_str().as_encoded_bytes().iter().chain(&[0]))
+    {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// Opens a project, asking `allow_external` before loading audio that lies outside the
-/// project's folder. The callback runs at most once per project; refusing cancels opening.
-/// IMPROVEMENT: a downloaded project can no longer silently read arbitrary local files.
-pub fn open_with(path: &Path, allow_external: &mut dyn FnMut(&Path) -> bool) -> Result<Song> {
+/// project's folder. The callback runs at most once, with every outside file (sorted,
+/// resolved), before any audio is read; refusing cancels opening. Missing files are
+/// reported as missing instead of asking about them.
+pub fn open_with(path: &Path, allow_external: &mut dyn FnMut(&[PathBuf]) -> bool) -> Result<Song> {
     let file = std::fs::read(path)?;
     let (version, mut input) = if let Some(input) = file.strip_prefix(MAGIC) {
         (3, input)
@@ -138,9 +152,9 @@ pub fn open_with(path: &Path, allow_external: &mut dyn FnMut(&Path) -> bool) -> 
     let mut song = Song::decode(read_blob(&mut input)?)?;
     let root = path.parent().unwrap_or(Path::new("."));
     let folder = root.canonicalize()?;
-    let mut external: Option<bool> = None;
-    let mut media = HashMap::new();
-    for track in &mut song.tracks {
+    // Parse every clip first, so consent covers the whole outside set at once.
+    let mut pending = Vec::new();
+    for (index, track) in song.tracks.iter_mut().enumerate() {
         let mut settings = [0; 9];
         input.read_exact(&mut settings)?;
         let [mute, solo, bass, treble, gain, pan, reverb, chorus, delay] = settings;
@@ -178,29 +192,40 @@ pub fn open_with(path: &Path, allow_external: &mut dyn FnMut(&Path) -> bool) -> 
                 None
             };
             let reference = root.join(std::str::from_utf8(read_blob(&mut input)?)?);
-            let inside = reference
+            let resolved = reference
                 .canonicalize()
-                .is_ok_and(|resolved| resolved.starts_with(&folder));
-            if !inside && !*external.get_or_insert_with(|| allow_external(&reference)) {
-                return Err("Opening cancelled: the project uses audio outside its folder.".into());
-            }
-            let wave: &Arc<Wave> = match media.entry(reference.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                    load_media(&reference)
-                        .map_err(|err| format!("{}: {err}", reference.display()))?,
-                ),
-            };
-            let edit = edit.unwrap_or_else(|| ClipEdit::full(wave));
-            if !edit.valid(wave) {
-                return Err("Audio clip settings exceed the source bounds.".into());
-            }
-            track.clips.push(Clip {
-                edit,
-                start: u64::from_le_bytes(tick),
-                wave: wave.clone(),
-            });
+                .map_err(|_| format!("Missing audio file: {}", reference.display()))?;
+            pending.push((index, u64::from_le_bytes(tick), edit, resolved));
         }
+    }
+    let mut outside: Vec<PathBuf> = pending
+        .iter()
+        .map(|(.., path)| path)
+        .filter(|path| !path.starts_with(&folder))
+        .cloned()
+        .collect();
+    outside.sort();
+    outside.dedup();
+    if !outside.is_empty() && !allow_external(&outside) {
+        return Err("Opening cancelled: the project uses audio outside its folder.".into());
+    }
+    let mut media = HashMap::new();
+    for (index, start, edit, reference) in pending {
+        let wave: &Arc<Wave> = match media.entry(reference.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                load_media(&reference).map_err(|err| format!("{}: {err}", reference.display()))?,
+            ),
+        };
+        let edit = edit.unwrap_or_else(|| ClipEdit::full(wave));
+        if !edit.valid(wave) {
+            return Err("Audio clip settings exceed the source bounds.".into());
+        }
+        song.tracks[index].clips.push(Clip {
+            edit,
+            start,
+            wave: wave.clone(),
+        });
     }
     if version == 3 {
         let mut present = [0];
@@ -331,6 +356,32 @@ mod tests {
         .unwrap();
         assert_eq!(asked, 1, "asked once per project, not per clip");
         assert_eq!(allowed.tracks[1].clips.len(), 1);
+        // A missing file is reported as missing, without a consent prompt.
+        std::fs::remove_file(&wav).unwrap();
+        let mut asked = 0;
+        let missing = open_with(&path, &mut |_| {
+            asked += 1;
+            true
+        });
+        assert_eq!(asked, 0);
+        let error = missing
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("Missing audio file"), "{error}");
+    }
+
+    #[test]
+    fn trust_fingerprint_changes_with_the_outside_files() {
+        let one = [PathBuf::from("/a/x.wav")];
+        let two = [PathBuf::from("/a/x.wav"), PathBuf::from("/b/y.wav")];
+        assert_eq!(fingerprint(&one), fingerprint(&one));
+        assert_ne!(fingerprint(&one), fingerprint(&two));
+        // Separators keep "/a" + "b" distinct from "/ab".
+        assert_ne!(
+            fingerprint(&[PathBuf::from("/a"), PathBuf::from("b")]),
+            fingerprint(&[PathBuf::from("/ab")])
+        );
     }
 
     #[test]

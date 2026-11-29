@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::mpsc::Sender;
+use crate::recording::{Target, Thru};
 
 const WHITE: [u8; 13] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21];
 const BLACK: [(usize, u8); 9] = [
@@ -15,33 +15,15 @@ const BLACK: [(usize, u8); 9] = [
 ];
 const KEYS: &str = "q1w2er3t4y5ui6o7p[8]9\\";
 
-/// Where piano notes sound.
+/// What the piano's route keeps open. Notes themselves go through the shared [`Thru`].
 enum Sink {
     /// The built-in SoundFont synth on its own audio stream.
-    Synth {
-        sender: Sender<song::Packet>,
-        _stream: audio::Playback,
-    },
+    Synth { _stream: audio::Playback },
     /// A MIDI output such as Microsoft GS Wavetable Synth, shared with song playback.
-    Midi {
-        port: String,
-        output: audio::SharedMidiOut,
-    },
+    Midi { port: String },
 }
 
 impl Sink {
-    fn send(&self, note: song::Packet) {
-        match self {
-            // A closed stream or port only silences the piano; it must not panic the UI.
-            Self::Synth { sender, .. } => {
-                let _ = sender.send(note);
-            }
-            Self::Midi { output, .. } => {
-                let _ = audio::send_midi(output, &note.bytes[..note.len]);
-            }
-        }
-    }
-
     fn matches(&self, midi: Option<&str>) -> bool {
         match (self, midi) {
             (Self::Synth { .. }, None) => true,
@@ -61,9 +43,8 @@ struct State {
     capture: Option<crate::recording::Capture>,
     docked: bool,
     patch: [u8; 5],
-    external: std::collections::BTreeSet<u8>,
-    controllers: std::collections::BTreeSet<u8>,
-    bent: bool,
+    /// Live route shared with the hardware controller's driver thread.
+    thru: Arc<Thru>,
 }
 
 impl State {
@@ -90,70 +71,43 @@ impl State {
         }
         let after = self.active(index);
         if before != after {
-            let note = packet(
-                self.channel,
-                if after { 0x90 } else { 0x80 },
+            let note = [
+                (if after { 0x90 } else { 0x80 }) | self.channel,
                 self.base + index as u8,
                 if after { 96 } else { 0 },
-                3,
-            );
-            if let Some(sink) = &self.sink {
-                sink.send(note);
-            }
+            ];
+            self.thru.send(note);
             if let Some(capture) = &self.capture {
-                capture.send(note.bytes);
+                capture.send(note);
             }
         }
     }
 
-    fn controller(&mut self, mut bytes: [u8; 3], time: std::time::Instant) {
-        let kind = bytes[0] & 0xf0;
-        bytes[0] = kind | self.channel;
-        match kind {
-            0x90 if bytes[2] != 0 => {
-                self.external.insert(bytes[1]);
-            }
-            0x80 | 0x90 => {
-                self.external.remove(&bytes[1]);
-            }
-            0xb0 if matches!(bytes[1], 1 | 33 | 64 | 66) => {
-                if bytes[2] == 0 {
-                    self.controllers.remove(&bytes[1]);
-                } else {
-                    self.controllers.insert(bytes[1]);
-                }
-            }
-            0xe0 => self.bent = bytes[1..] != [0, 64],
-            _ => {}
+    /// Plays an on-screen bend or modulation move and captures it during a take.
+    fn slider(&self, bytes: [u8; 3], time: std::time::Instant) {
+        let played = self.thru.play(bytes);
+        if let Some(capture) = &self.capture {
+            capture.send_at(time, played);
         }
-        if let Some(sink) = &self.sink {
-            sink.send(song::Packet {
-                track: 0,
-                micros: 0,
-                bytes,
-                len: if matches!(kind, 0xc0 | 0xd0) { 2 } else { 3 },
-            });
-        }
+    }
+
+    /// Records a hardware message that the thru already played on the driver thread.
+    fn captured(&self, bytes: [u8; 3], time: std::time::Instant) {
         if let Some(capture) = &self.capture {
             capture.send_at(time, bytes);
         }
     }
 
-    fn release_external(&mut self) {
-        if let Some(sink) = &self.sink {
-            for key in std::mem::take(&mut self.external) {
-                sink.send(packet(self.channel, 0x80, key, 0, 3));
-            }
-            for cc in std::mem::take(&mut self.controllers) {
-                sink.send(packet(self.channel, 0xb0, cc, 0, 3));
-            }
-            if self.bent {
-                sink.send(packet(self.channel, 0xe0, 0, 64, 3));
+    /// Silences held controller notes, pedals and bend. With `capture`, the releases
+    /// also end the take's notes (the controller was unplugged mid-take).
+    fn release_controller(&self, capture: bool) {
+        let sent = self.thru.release();
+        if let Some(take) = self.capture.as_ref().filter(|_| capture) {
+            let now = std::time::Instant::now();
+            for bytes in sent {
+                take.send_at(now, bytes);
             }
         }
-        self.external.clear();
-        self.controllers.clear();
-        self.bent = false;
     }
 
     fn handle_keys(&mut self, event: Event, allow_press: bool) -> bool {
@@ -201,20 +155,13 @@ impl State {
     }
 }
 
-fn packet(channel: u8, code: u8, a: u8, b: u8, len: usize) -> song::Packet {
-    song::Packet {
-        track: 0,
-        micros: 0,
-        bytes: [code | channel, a, b],
-        len,
-    }
-}
-
 pub(super) struct Keyboard {
     window: Window,
     keys: Frame,
     chord: Frame,
     state: Rc<RefCell<State>>,
+    pitch: fltk::valuator::HorNiceSlider,
+    modulation: fltk::valuator::HorNiceSlider,
 }
 
 impl Keyboard {
@@ -389,15 +336,16 @@ impl Keyboard {
         let shared = state.clone();
         pitch.set_callback(move |slider| {
             let bend = slider.value() as i32 + 8192;
-            shared.borrow_mut().controller(
+            shared.borrow().slider(
                 [0xe0, (bend & 127) as u8, (bend >> 7) as u8],
                 std::time::Instant::now(),
             );
         });
         let mut center = Button::new(290, 212, 65, 25, "Center");
+        let mut centered = pitch.clone();
         center.set_callback(move |_| {
-            pitch.set_value(0.);
-            pitch.do_callback();
+            centered.set_value(0.);
+            centered.do_callback();
         });
         flat_label(377, 212, 92, 25, "Modulation", 13, SUBTLE);
         let mut modulation = fltk::valuator::HorNiceSlider::new(473, 212, 233, 25, None);
@@ -407,8 +355,8 @@ impl Keyboard {
         let shared = state.clone();
         modulation.set_callback(move |slider| {
             shared
-                .borrow_mut()
-                .controller([0xb0, 1, slider.value() as u8], std::time::Instant::now());
+                .borrow()
+                .slider([0xb0, 1, slider.value() as u8], std::time::Instant::now());
         });
         window.end();
         Self {
@@ -416,6 +364,8 @@ impl Keyboard {
             keys,
             chord,
             state,
+            pitch,
+            modulation,
         }
     }
 
@@ -442,12 +392,27 @@ impl Keyboard {
         self.chord.redraw();
     }
 
-    pub fn controller(&self, bytes: [u8; 3], time: std::time::Instant) {
-        self.state.borrow_mut().controller(bytes, time);
+    /// The live route a hardware controller plays through.
+    pub fn thru(&self) -> Arc<Thru> {
+        self.state.borrow().thru.clone()
     }
 
-    pub fn release_controller(&self) {
-        self.state.borrow_mut().release_external();
+    /// Captures a hardware message during a take (it has already sounded).
+    pub fn controller(&self, bytes: [u8; 3], time: std::time::Instant) {
+        self.state.borrow().captured(bytes, time);
+    }
+
+    /// Releases controller notes, pedals and bend, and recentres the on-screen sliders.
+    /// `capture` also writes the releases into a running take.
+    pub fn release_controller(&mut self, capture: bool) {
+        self.state.borrow().release_controller(capture);
+        self.reset_sliders();
+    }
+
+    fn reset_sliders(&mut self) {
+        // Set without callbacks: the release above already sent the neutral values.
+        self.pitch.set_value(0.);
+        self.modulation.set_value(0.);
     }
 
     /// True while the piano has somewhere to send notes.
@@ -459,8 +424,11 @@ impl Keyboard {
     pub fn disconnect(&mut self) {
         let mut state = self.state.borrow_mut();
         state.release();
-        state.release_external();
+        let channel = state.channel;
+        state.thru.route(None, channel);
         state.sink = None;
+        drop(state);
+        self.reset_sliders();
     }
 
     /// Routes the piano to `midi` (a MIDI output) or, without one, to the SoundFont.
@@ -495,8 +463,8 @@ impl Keyboard {
         if unchanged {
             return Ok(false);
         }
-        let sink = match (midi, font) {
-            (Some((port, output)), _) => Sink::Midi { port, output },
+        let (sink, target) = match (midi, font) {
+            (Some((port, output)), _) => (Sink::Midi { port }, Target::Midi(output)),
             (None, Some(font)) => {
                 let timeline = song::Timeline {
                     clips: vec![],
@@ -515,10 +483,7 @@ impl Keyboard {
                     .as_ref()
                     .ok_or("The software synthesizer has no audition input.")?
                     .clone();
-                Sink::Synth {
-                    sender,
-                    _stream: stream,
-                }
+                (Sink::Synth { _stream: stream }, Target::Synth(sender))
             }
             (None, None) => {
                 return Err("Load an SF2 SoundFont, or choose a MIDI output such as \
@@ -529,14 +494,16 @@ impl Keyboard {
         let mut state = self.state.borrow_mut();
         // Release the old route before applying the new instrument on shared MIDI outputs.
         state.release();
-        state.release_external();
+        state.thru.route(Some(target), channel);
         for (cc, value) in [0, 32, 7, 10].into_iter().zip(patch) {
-            sink.send(packet(channel, 0xb0, cc, value, 3));
+            state.thru.send([0xb0 | channel, cc, value]);
         }
-        sink.send(packet(channel, 0xc0, patch[4], 0, 2));
+        state.thru.send([0xc0 | channel, patch[4], 0]);
         state.channel = channel;
         state.patch = patch;
         state.sink = Some(sink);
+        drop(state);
+        self.reset_sliders();
         Ok(true)
     }
 
@@ -553,34 +520,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn controller_captures_pitch_bend_and_modulation_on_selected_channel() {
+    fn sliders_and_hardware_are_captured_on_the_routed_channel() {
         let (recording, capture) = crate::recording::Recording::virtual_piano();
-        let mut state = State {
+        let state = State {
             channel: 2,
             capture: Some(capture),
             ..State::default()
         };
+        let (send, out) = std::sync::mpsc::channel();
+        state.thru.route(Some(Target::Synth(send)), 2);
         let time = recording.origin();
-        state.controller([0xe8, 127, 127], time);
-        state.controller([0xb8, 1, 96], time);
-        state.controller([0x98, 60, 90], time);
-        assert!(state.bent);
-        assert!(state.controllers.contains(&1));
-        assert!(state.external.contains(&60));
-        state.controller([0x98, 60, 0], time);
-        assert!(state.external.is_empty());
-        state.release_external();
-        assert!(!state.bent);
-        assert!(state.controllers.is_empty());
+        state.slider([0xe8, 127, 127], time);
+        state.slider([0xb8, 1, 96], time);
+        // Hardware messages arrive already rechannelled by the thru.
+        state.captured(state.thru.play([0x98, 60, 90]), time);
+        state.release_controller(true);
         assert_eq!(
-            recording.events().collect::<Vec<_>>(),
+            recording
+                .events()
+                .map(|(_, bytes)| bytes)
+                .collect::<Vec<_>>(),
             [
-                (0, [0xe2, 127, 127]),
-                (0, [0xb2, 1, 96]),
-                (0, [0x92, 60, 90]),
-                (0, [0x92, 60, 0]),
+                [0xe2, 127, 127],
+                [0xb2, 1, 96],
+                [0x92, 60, 90],
+                [0x82, 60, 0],
+                [0xb2, 1, 0],
+                [0xe2, 0, 64],
             ]
         );
+        assert_eq!(out.try_iter().count(), 6);
     }
 
     #[test]

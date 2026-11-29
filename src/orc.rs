@@ -92,8 +92,9 @@ pub fn layout(voyl: &[u8], pool_frames: u32) -> Result<Layout, &'static str> {
     }
     let _version = read.byte()?;
     let block_count = read.vlq()?;
-    // Each block needs at least 4 header bytes and one peak: bound the allocation by the input.
-    if block_count as usize > read.remaining() / 8 {
+    // Each block needs at least its four one-byte VLQ fields (an empty block has no
+    // peaks), so bound the allocation by the input without rejecting empty blocks.
+    if block_count as usize > read.remaining() / 4 {
         return Err("voyl block count exceeds its size");
     }
     let mut blocks = Vec::with_capacity(block_count as usize);
@@ -374,6 +375,11 @@ mod tests {
             bytes.extend(std::iter::repeat_n(0, peaks as usize * 4));
         }
         bytes.extend([0, 1, 2, 0, 2, 3, 1]);
+        // Three peakless empty blocks take four bytes each; the count bound must allow them.
+        let mut empty = vec![0, 0x0b, 3];
+        empty.extend([0, 0, 0, 1].repeat(3));
+        empty.extend([0, 0]);
+        assert!(super::layout(&empty, 0).is_ok());
         let layout = layout(&bytes, 200).unwrap();
         assert_eq!(
             layout.lanes,

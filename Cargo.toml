@@ -1,6 +1,6 @@
 [package]
 name = "nu-digi-studio"
-version = "0.9.11"
+version = "0.9.12"
 edition = "2021"
 description = "Lightweight MIDI and WAV studio with SoundFont playback"
 

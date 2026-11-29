@@ -1024,6 +1024,34 @@ impl Song {
         Ok(tracks)
     }
 
+    /// Moves imported melodic tracks off MIDI channels that existing tracks already use
+    /// with a different instrument (the later program change would retune both).
+    /// Drums stay on channel 10. Returns how many clashes had no free channel left.
+    pub fn assign_free_channels(existing: &[Track], imported: &mut [Track]) -> usize {
+        let patch = |track: &Track| (track.setting(Some(0)), track.setting(None));
+        let mut used: std::collections::HashMap<u8, (u8, u8)> = existing
+            .iter()
+            .filter(|track| !track.is_audio())
+            .map(|track| (track.channel, patch(track)))
+            .collect();
+        let mut unresolved = 0;
+        for track in imported.iter_mut().filter(|track| !track.is_audio()) {
+            let wanted = patch(track);
+            let clash = track.channel != 9
+                && used
+                    .get(&track.channel)
+                    .is_some_and(|&owner| owner != wanted);
+            if clash {
+                match (0..16).find(|channel| *channel != 9 && !used.contains_key(channel)) {
+                    Some(free) => track.set_channel(free),
+                    None => unresolved += 1,
+                }
+            }
+            used.entry(track.channel).or_insert(wanted);
+        }
+        unresolved
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let smf = Smf::parse(bytes)?;
         if smf.header.format == Format::Sequential {
@@ -1347,7 +1375,21 @@ impl Song {
         Timeline {
             clips,
             audio_tracks,
-            instrument_tracks:self.tracks.iter().enumerate().filter(|(_,t)|t.events.iter().any(|(_,event)|matches!(event,Event::Midi(_,MidiMessage::NoteOn{vel,..}) if vel.as_int()>0))).map(|(index,_)|index).collect(),
+            // Tracks that actually sound a note get their own instrument bus.
+            instrument_tracks: self
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| {
+                    track.events.iter().any(|(_, event)| {
+                        matches!(
+                            event,
+                            Event::Midi(_, MidiMessage::NoteOn { vel, .. }) if vel.as_int() > 0
+                        )
+                    })
+                })
+                .map(|(index, _)| index)
+                .collect(),
             buses: self.tracks.iter().map(|t| t.bus.clone()).collect(),
             packets,
             duration,
@@ -1363,16 +1405,11 @@ fn riff_midi(bytes: &[u8]) -> io::Result<&[u8]> {
     }
     let size = |field: &[u8]| u32::from_le_bytes(field.try_into().unwrap()) as usize;
     // Voyetra ORC files can append a separate WAVE form. Only inspect the RMID form.
-    let end = 8usize
-        .checked_add(size(&bytes[4..8]))
-        .ok_or_else(|| invalid("Invalid RMID size."))?;
-    let mut chunks = bytes
-        .get(12..end)
-        .ok_or_else(|| invalid("Truncated or invalid RMID container."))?;
-    while !chunks.is_empty() {
-        let header = chunks
-            .get(..8)
-            .ok_or_else(|| invalid("Truncated RMID chunk header."))?;
+    // Some writers overstate the RIFF size; read no further than the file itself.
+    let end = 8usize.saturating_add(size(&bytes[4..8])).min(bytes.len());
+    let mut chunks = &bytes[12..end];
+    // Fewer than eight trailing bytes cannot hold a chunk; treat them as padding.
+    while let Some(header) = chunks.get(..8) {
         let len = size(&header[4..8]);
         let body = &chunks[8..];
         let data = body
@@ -1381,10 +1418,8 @@ fn riff_midi(bytes: &[u8]) -> io::Result<&[u8]> {
         if &header[..4] == b"data" && data.starts_with(b"MThd") {
             return Ok(data);
         }
-        chunks = len
-            .checked_add(len % 2)
-            .and_then(|padded| body.get(padded..))
-            .ok_or_else(|| invalid("Missing RMID chunk padding."))?;
+        // The last chunk may omit its odd-length pad byte.
+        chunks = body.get(len + len % 2..).unwrap_or_default();
     }
     Err(invalid("The RMID container has no MIDI data chunk."))
 }
@@ -1412,6 +1447,29 @@ mod tests {
         assert_eq!((bass.start, bass.end), (0, 1));
         assert_eq!(tracks[0].events.len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn imported_tracks_avoid_channels_with_other_instruments() {
+        let mut piano = Track::default();
+        piano.add_note(0, 96, 60, 90);
+        let mut organ = piano.clone();
+        organ.set_setting(None, 19);
+        let same = piano.clone();
+        let mut drums = piano.clone();
+        drums.set_channel(9);
+        let existing = [piano, drums.clone()];
+        let mut imported = vec![organ, same, drums];
+        assert_eq!(Song::assign_free_channels(&existing, &mut imported), 0);
+        // The organ moves; an identical piano and the drums may share their channels.
+        assert_eq!(
+            imported
+                .iter()
+                .map(|track| track.channel)
+                .collect::<Vec<_>>(),
+            [1, 0, 9]
+        );
+        assert!(imported[0].notes().iter().all(|note| note.channel == 1));
     }
 
     #[test]
@@ -1552,7 +1610,15 @@ mod tests {
         riff.extend((chunks.len() as u32).to_le_bytes());
         riff.extend(chunks);
         assert_eq!(riff_midi(&riff).unwrap(), midi);
-        assert!(riff_midi(&riff[..riff.len() - 1]).is_err());
+        // A truncated MIDI chunk is still rejected...
+        assert!(riff_midi(&riff[..riff.len() - 4]).is_err());
+        // ...but an overstated RIFF size and a missing final pad byte are tolerated.
+        let mut overstated = riff.clone();
+        overstated[4..8].copy_from_slice(&(riff.len() as u32 + 64).to_le_bytes());
+        assert_eq!(riff_midi(&overstated).unwrap(), midi);
+        if !midi.len().is_multiple_of(2) {
+            assert_eq!(riff_midi(&riff[..riff.len() - 1]).unwrap(), midi);
+        }
         let mut oversized = riff.clone();
         oversized[26..30].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(riff_midi(&oversized).is_err());

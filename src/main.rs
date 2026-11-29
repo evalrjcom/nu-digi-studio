@@ -215,6 +215,13 @@ struct Model {
     vst_bounce_in_progress: bool,
     inputs: Vec<recording::InputPort>,
     midi_monitor: Option<recording::Recording>,
+    /// Name of the open controller, used to notice when it is unplugged.
+    midi_input_name: Option<String>,
+    /// An unplugged (or not yet plugged in) controller to reopen when it returns.
+    midi_lost: Option<String>,
+    midi_checked: std::time::Instant,
+    /// Controller messages dropped by a full queue, reported once.
+    input_dropped: usize,
     view_beat: Tick,
     track_scroll: usize,
     last_beat: Tick,
@@ -291,6 +298,10 @@ impl Model {
             vst_bounce_in_progress: false,
             inputs: Vec::new(),
             midi_monitor: None,
+            midi_input_name: None,
+            midi_lost: None,
+            midi_checked: std::time::Instant::now(),
+            input_dropped: 0,
             view_beat: 0,
             track_scroll: 0,
             last_beat: 0,
@@ -356,24 +367,43 @@ impl Model {
                     .unwrap_or_else(|_| path.clone())
                     .display()
             );
-            let trusted = self.settings.get(&key) == Some("1");
-            let mut approved = false;
+            // Trust is bound to the exact set of outside files, not just the path: a
+            // different project saved over a trusted one is asked about again.
+            let mut remember = None;
             let song = project::open_with(&path, &mut |media| {
-                approved = trusted
-                    || dialog::choice2_default(
-                        &format!(
-                            "This project uses audio outside its folder, for example:\n{}\n\nLoad audio from outside the project folder?",
-                            media.display()
-                        ),
-                        "Cancel",
-                        "Load",
-                        "",
-                    ) == Some(1);
+                let fingerprint = project::fingerprint(media);
+                if self.settings.get(&key) == Some(fingerprint.as_str()) {
+                    return true;
+                }
+                let shown = media
+                    .iter()
+                    .take(5)
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let more = media.len().saturating_sub(5);
+                let more = if more > 0 {
+                    format!("\n…and {more} more")
+                } else {
+                    String::new()
+                };
+                let approved = dialog::choice2_default(
+                    &format!(
+                        "This project uses {} audio file(s) outside its folder:\n{shown}{more}\n\nLoad audio from outside the project folder?",
+                        media.len()
+                    ),
+                    "Cancel",
+                    "Load",
+                    "",
+                ) == Some(1);
+                if approved {
+                    remember = Some(fingerprint);
+                }
                 approved
             })?;
-            if approved && !trusted {
+            if let Some(fingerprint) = remember {
                 // Remember the answer so the user's own projects are not questioned again.
-                let _ = self.settings.set(&key, "1");
+                let _ = self.settings.set(&key, &fingerprint);
             }
             (song, "Studio project opened.".into())
         } else {
@@ -1708,12 +1738,22 @@ impl Ui {
                 .set_label(&format!("Audio input level unavailable · {error}"));
         }
         model.inputs = recording::inputs().unwrap_or_default();
+        self.fill_midi_inputs(model, prior.as_deref());
+    }
+
+    /// Rebuilds the controller menu and selects `select` if it is present.
+    fn fill_midi_inputs(&mut self, model: &Model, select: Option<&str>) {
         self.midi_input.clear();
         self.midi_input.add_choice("No MIDI controller");
         for device in &model.inputs {
             self.midi_input.add_choice(&menu_label(&device.name));
         }
-        let index = prior.and_then(|name| model.inputs.iter().position(|port| port.name == name));
+        let index = select.and_then(|name| {
+            model
+                .inputs
+                .iter()
+                .position(|port| recording::same_device(&port.name, name))
+        });
         self.midi_input.set_value(index.map_or(0, |i| i as i32 + 1));
     }
 }
@@ -1934,9 +1974,14 @@ fn connect_piano(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
     Ok(())
 }
 
+/// Settings key holding the last chosen MIDI controller name ("" = none).
+const INPUT_KEY: &str = "midi-input";
+
 fn connect_midi_input(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
-    ui.keyboard.release_controller();
+    ui.keyboard.release_controller(false);
     model.midi_monitor = None;
+    model.midi_input_name = None;
+    model.midi_lost = None;
     let Some(port) = ui
         .midi_input
         .value()
@@ -1945,11 +1990,14 @@ fn connect_midi_input(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
     else {
         return Ok(());
     };
-    match recording::Recording::start(&port.port) {
+    // The controller plays through the piano's live route on the MIDI driver thread.
+    match recording::Recording::start(&port.port, ui.keyboard.thru()) {
         Ok(input) => {
             ui.status
                 .set_label(&format!("MIDI controller: {}", port.name));
+            model.midi_input_name = Some(port.name.clone());
             model.midi_monitor = Some(input);
+            model.midi_checked = std::time::Instant::now();
             Ok(())
         }
         Err(error) => {
@@ -1959,13 +2007,89 @@ fn connect_midi_input(ui: &mut Ui, model: &mut Model) -> song::Result<()> {
     }
 }
 
-fn poll_midi_input(ui: &Ui, model: &Model) {
-    if let Some(input) = &model.midi_monitor {
-        for (micros, bytes) in input.events() {
-            let time = input.origin() + std::time::Duration::from_micros(micros);
-            ui.keyboard.controller(bytes, time);
-        }
+/// Reopens the controller chosen last session, or waits for it to be plugged in.
+fn startup_midi_input(ui: &mut Ui, model: &mut Model) {
+    let Some(name) = model
+        .settings
+        .get(INPUT_KEY)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    ui.fill_midi_inputs(model, Some(&name));
+    if ui.midi_input.value() == 0 {
+        model.midi_lost = Some(name);
+        return;
     }
+    if let Err(error) = connect_midi_input(ui, model) {
+        ui.status
+            .set_label(&format!("MIDI controller {name} is unavailable: {error}"));
+    }
+}
+
+/// Every two seconds, notices an unplugged controller (releasing its held notes so
+/// nothing hangs) and reopens it when it returns. Returns true when the route changed.
+fn watch_midi_input(ui: &mut Ui, model: &mut Model) -> bool {
+    let Some(name) = model
+        .midi_input_name
+        .clone()
+        .or_else(|| model.midi_lost.clone())
+    else {
+        return false;
+    };
+    if model.midi_checked.elapsed() < std::time::Duration::from_secs(2) {
+        return false;
+    }
+    model.midi_checked = std::time::Instant::now();
+    // A failed scan proves nothing; try again next time.
+    let Ok(inputs) = recording::inputs() else {
+        return false;
+    };
+    let present = inputs
+        .iter()
+        .any(|port| recording::same_device(&port.name, &name));
+    if model.midi_monitor.is_some() && !present {
+        // Keep what already arrived, then end held notes, also in a running take.
+        poll_midi_input(ui, model);
+        ui.keyboard.release_controller(model.recording.is_some());
+        model.midi_monitor = None;
+        model.midi_input_name = None;
+        model.midi_lost = Some(name.clone());
+        ui.status.set_label(&format!(
+            "MIDI controller {name} disconnected · it reconnects when plugged back in."
+        ));
+        return true;
+    }
+    if model.midi_monitor.is_none() && present {
+        model.inputs = inputs;
+        ui.fill_midi_inputs(model, Some(&name));
+        match connect_midi_input(ui, model) {
+            Ok(()) => ui
+                .status
+                .set_label(&format!("MIDI controller {name} reconnected.")),
+            Err(error) => {
+                model.midi_lost = Some(name.clone());
+                ui.status
+                    .set_label(&format!("MIDI controller {name} is back but busy: {error}"));
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Captures controller messages queued since the last poll. They have already sounded.
+fn poll_midi_input(ui: &Ui, model: &mut Model) {
+    let Some(input) = &model.midi_monitor else {
+        return;
+    };
+    for (micros, bytes) in input.events() {
+        let time = input.origin() + std::time::Duration::from_micros(micros);
+        ui.keyboard.controller(bytes, time);
+    }
+    let dropped = input.take_dropped();
+    model.input_dropped += dropped;
 }
 
 /// An audio-input menu entry: device name, ordinal among same-named devices, channels.
@@ -2433,7 +2557,17 @@ fn apply(
     }
     match action {
         Action::Devices => ui.devices.show(),
-        Action::MidiInputChanged => connect_midi_input(ui, model)?,
+        Action::MidiInputChanged => {
+            let connected = connect_midi_input(ui, model);
+            // Remember the choice (or "none") so the controller reopens next session.
+            let chosen = model.midi_input_name.clone().unwrap_or_default();
+            if model.settings.get(INPUT_KEY) != Some(chosen.as_str()) {
+                if let Err(error) = model.settings.set(INPUT_KEY, &chosen) {
+                    eprintln!("Could not save the MIDI controller choice: {error}");
+                }
+            }
+            connected?;
+        }
         Action::CountIn(beats) => {
             model.count_beats = beats;
             ui.status.set_label(if beats == 0 {
@@ -2751,6 +2885,7 @@ fn apply(
                 return Err("This import exceeds the MIDI track limit.".into());
             }
             let count = tracks.len();
+            let unresolved = Song::assign_free_channels(&model.song.tracks, &mut tracks);
             model.checkpoint();
             model.track = model.song.tracks.len();
             model.song.tracks.extend(tracks);
@@ -2760,8 +2895,13 @@ fn apply(
             model.mixer = false;
             model.track_scroll = model.track;
             model.fit_pitch();
-            ui.status
-                .set_label(&format!("Imported {count} MIDI tracks at project start."));
+            ui.status.set_label(&if unresolved == 0 {
+                format!("Imported {count} MIDI tracks at project start.")
+            } else {
+                format!(
+                    "Imported {count} MIDI tracks; {unresolved} share a channel with a different instrument (all 15 melodic channels are in use)."
+                )
+            });
         }
         Action::ImportWave | Action::ImportOrcPool => {
             let pool = matches!(action, Action::ImportOrcPool);
@@ -3949,6 +4089,8 @@ fn apply(
                 model.playback = None;
                 let (duration, mut events, dropped) =
                     recording.finish(std::mem::take(&mut model.captured));
+                // Controller messages lost before capture are also missing from the take.
+                let dropped = dropped + std::mem::take(&mut model.input_dropped);
                 // Controller callbacks and virtual keys share a take, but may reach the UI out of order.
                 events.sort_by_key(|event| event.0);
                 let lead = model.record_lead;
@@ -4820,13 +4962,16 @@ fn main() {
         }
         // After the SoundFont: loading one resets the selector to software output.
         startup_output(&mut ui, &mut model);
+        startup_midi_input(&mut ui, &mut model);
         ui.sync(&mut model);
     }
     install_space_shortcut(&ui, send);
     ui.win.show();
     while ui.win.shown() {
+        // Live controller play no longer waits on this loop; 20 ms only paces capture
+        // draining, which keeps each message's own driver timestamp.
         let interval = if model.borrow().midi_monitor.is_some() {
-            0.005
+            0.02
         } else {
             0.05
         };
@@ -4854,7 +4999,16 @@ fn main() {
             }
         }
         let mut model = model.borrow_mut();
-        poll_midi_input(&ui, &model);
+        poll_midi_input(&ui, &mut model);
+        if watch_midi_input(&mut ui, &mut model) {
+            ui.sync(&mut model);
+        }
+        if model.recording.is_none() && model.input_dropped > 0 {
+            let dropped = std::mem::take(&mut model.input_dropped);
+            ui.status.set_label(&format!(
+                "{dropped} MIDI controller messages arrived faster than the display could follow; live play was unaffected."
+            ));
+        }
         while let Ok(message) = messages.try_recv() {
             model.export_in_progress = false;
             match message {
