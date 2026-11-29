@@ -542,7 +542,9 @@ impl Playback {
                             let count = chunk.len() / channels;
                             let before = renderer.frame;
                             renderer.render(&mut left[..count], &mut right[..count]);
-                            if renderer.looping && renderer.frame < before.saturating_add(count as u64) {
+                            if renderer.looping
+                                && renderer.frame < before.saturating_add(count as u64)
+                            {
                                 state.loops.fetch_add(1, Ordering::Relaxed);
                             }
                             for (index, frame) in chunk.chunks_exact_mut(channels).enumerate() {
