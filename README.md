@@ -1,8 +1,10 @@
-# Nu-Digi-Studio 0.9.12
+# Nu-Digi-Studio 0.10.0
 
-Nu-Digi-Studio is a lightweight desktop MIDI and audio studio in Rust and FLTK. Arrange MIDI and WAV clips, audition instruments on a virtual piano, and export a stereo mix. You can also route the arrangement to an external MIDI device.
+Nu-Digi-Studio is a lightweight desktop MIDI and audio studio in Rust and FLTK. Compose in a chord-aware piano roll, record from a microphone or audio interface with punch in/out, arrange MIDI and WAV clips, render through VST plug-ins, audition instruments on a virtual piano, and export a stereo mix. You can also route the arrangement to an external MIDI device.
 
 [Download a build from GitHub Actions](https://github.com/evalrjcom/nu-digi-studio/actions/workflows/build.yml).
+
+Nu-Digi-Studio is the production edition of [nu-digi-core](https://github.com/evalrjcom/nu-digi-core), the engine it shares with the composer app [Nu Digi Orch](https://github.com/evalrjcom/nu-digi-orch). Both read and write the same `.nds`, `.mid` and `.orc` files. Studio adds microphone and audio-interface recording, punch in/out, input latency calibration and VST rendering. Each app keeps its own settings.
 
 ## Track view and playhead
 
@@ -22,6 +24,30 @@ During playback and recording, the amber vertical line marks the current musical
 | Ctrl+K | Open the virtual piano. |
 | Ctrl+Z / Ctrl+Y | Undo or redo. |
 
+## Piano roll editing
+
+Use the tool selector below the piano roll in Split View or Full Piano Roll.
+
+| Tool or control | What it does |
+| --- | --- |
+| **Pencil** | Click to add a note at the snap grid. Drag across empty space to draw a longer note. |
+| **Select** | Click a note or drag a box from empty space. Shift-click or Ctrl-click toggles individual notes, and Shift-drag adds to the selection. |
+| **Move / resize** | With Pencil or Select, drag the body of a note to move it in time and pitch. Drag either edge (the cursor changes) to change its duration. Drag a selected note to edit the whole selection. |
+| **Velocity** | Drag up or down on a note to change its velocity. Select several notes first to change them together. |
+| **Double-click** | Opens a dialog for the exact start tick, key, length and velocity of a note. |
+| **Apply / Quantize** | Enter exact values in the note fields and click Apply, or snap the selected starts with Quantize. With several notes selected, Apply uses the first selected note as the reference and shifts the group by the same amounts. |
+| **Edit menu** | Select All Notes (Ctrl+A), Cut (Ctrl+X), Copy (Ctrl+C), Paste Notes at Cursor (Ctrl+V) and Duplicate (Ctrl+D) work with groups. Click the ruler to set the paste cursor. Delete removes the selection and right-click erases one note. Undo restores the entire edit. |
+
+### Compose from detected chords
+
+Select a melodic track for the new notes and click below a detected chord with **Chord tone**, **Chord shape**, **1st inversion**, **Arp up**, or **Arp down**. The generated notes appear as an outlined preview. Set the rhythm (snap grid or triplet) or voicing (close or octave spread) in **Edit → Piano Roll**, then click again for a new preview. Click **Commit pattern** to add the MIDI notes, or press **Esc** to discard them. Generated notes stop at the next chord boundary. Switching tracks or editing the song discards an uncommitted preview.
+
+To reuse a motif, select notes and copy them with **Ctrl+C**, switch to the destination track, then choose **Fit motif**. Click to fit it once or drag across a range to repeat it. The preview keeps the motif's rhythm and velocity, moves each attack to the nearest tone of the detected chord, and leaves gaps where no chord is detected.
+
+### Velocity and MIDI automation lanes
+
+In **Edit → Piano Roll → Lane**, choose **Velocity**, **Expression (CC11)**, or **Sustain (CC64)**. The lane opens under the roll. Click to set one grid position or drag to draw across several. Velocity changes existing attacks, Expression draws a level ramp, and the upper and lower halves of the Sustain lane set pedal down and pedal up. Each stroke is one undo step. Controller events are saved in projects, MIDI and ORC exports. Software playback applies the lanes per instrument track, and external devices receive standard MIDI channel messages.
+
 ## Track mixer
 
 Choose **Track mixer** in the view selector. Each strip shows the track name, MIDI channel and program. Drag the vertical volume fader or horizontal pan slider, and click Mute or Solo while playing. Scroll over the mixer to reach additional tracks. Volume and pan use standard MIDI values from 0 to 127, with pan centered at 64. SoundFont instrument tracks have independent volume, pan, bank, and program even when their MIDI channels match. External MIDI devices share these settings per channel.
@@ -29,9 +55,9 @@ Choose **Track mixer** in the view selector. Each strip shows the track name, MI
 ## Start composing
 
 1. Open a MIDI file with **File → Open**, or open the built-in two-track song with **File → Open Demo**.
-2. Open **Audio / MIDI… → Load SF2…** and select a SoundFont 2 file. The software synth plays through the system default or a device selected under **Audio output**. On Linux the app also checks common system SoundFont locations. Set `NU_DIGI_ORCH_SF2` to load a specific file at startup.
+2. Open **Audio / MIDI… → Load SF2…** and select a SoundFont 2 file. The software synth plays through the system default or a device selected under **Audio output**. On Linux the app also checks common system SoundFont locations. Set `NU_DIGI_STUDIO_SF2` to load a specific file at startup. The older `NU_DIGI_ORCH_SF2` is still read when `NU_DIGI_STUDIO_SF2` is unset.
 3. Press **Play** or activate **Loop** before playback. To send MIDI to hardware or another application, select its port under **Audio / MIDI… → MIDI output**.
-4. Double-click a track lane to open its piano roll. Click the piano roll to add or select a note. Drag a note to move it in pitch and time, or drag either edge to resize it. The highlighted note follows the snap grid during the drag. Right-click or press Delete with the roll focused to remove a note. The note fields below the roll set exact tick position, pitch, duration, and velocity. **Snap** controls the edit grid, and **New length** controls the duration of newly drawn notes.
+4. Double-click a track lane to open its piano roll. Choose a tool in the selector below the roll (see [Piano roll editing](#piano-roll-editing)). **Snap** controls the edit grid, and **New length** controls the duration of newly drawn notes. The note fields below the roll set exact tick position, pitch, duration, and velocity.
 5. Use **+ Add** to add a MIDI track, or **−** to remove the selected track. Select a MIDI channel and program and set bank, volume, and pan in the track table. Channel 10 is percussion in General MIDI. Click a **Prog** value or **SoundFont presets…** to browse banks, patches, and names in the loaded SoundFont. Select a preset, then click **Apply to track**. External devices share patch and controller settings per MIDI channel. Mute and Solo control playback and WAV export for the current session.
 6. Choose your keyboard in **Audio / MIDI… → MIDI controller**. Play the selected track immediately, or press **Record** to capture a take from the start of the timeline. **Stop** adds the take as a new editable track. The app remembers the controller and reopens it at the next start. If you unplug it, held notes, pedals, and pitch bend are released, and the controller reconnects automatically within about two seconds of being plugged back in.
 7. Use **File → Save Project** to save the arrangement as `.nds`, **Export MIDI** for standard MIDI, or **Export WAV** for a stereo 44.1 kHz, 16-bit mix.
@@ -53,7 +79,7 @@ For longer songs, set **First beat** to move horizontally and **Top key** to cha
 
 When an ORC contains an embedded WAVE form, **File → Open** places its audio exactly where Digital Orchestrator played it. The private `voyl` chunk divides the audio pool into blocks and stores, for each audio track, the sequence of silences and blocks from the start of the song. The importer reads that table and puts each clip on its designated audio track, such as *Clean Gtr*, *Dirt Gtr*, and *Lead Gtr*, at its recorded time to the sample. Blocks that continue one recording become one clip, so a part with gaps appears as several clips on the same track. If the file has more audio lanes than audio tracks, the extra lanes get **ORC audio lane N** tracks. Each lane's ORC volume and pan carry over to the track mixer. If the placement table cannot be read, the whole pool is put on one **ORC audio pool** track at the start and the status line says so. Clips are trimmed views of the shared pool, so no audio is copied.
 
-**File → Add Audio from ORC** adds an ORC's audio to an existing project at the playhead, one track per audio lane, keeping the clips' relative timing. Opening a complete ORC already loads its embedded audio. With a MIDI output selected (including Microsoft GS), Studio plays WAV tracks through **Audio device** at the same time. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
+**File → Add Audio from ORC** adds an ORC's audio to an existing project at the playhead, one track per audio lane, keeping the clips' relative timing. Opening a complete ORC already loads its embedded audio. With a MIDI output selected (including Microsoft GS), Nu-Digi-Studio plays WAV tracks through **Audio device** at the same time. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
 
 ### Digital Orchestrator export
 
@@ -81,6 +107,14 @@ cargo test --locked
 cargo run --release --locked
 ```
 
+This repository contains only the app entry point (`src/main.rs`). The engine and UI come from `nu-digi-core`, pinned by `rev` in `Cargo.toml`. To build against a local checkout of the core placed next to this one, without editing `Cargo.toml`:
+
+```sh
+cargo run --config 'patch."https://github.com/evalrjcom/nu-digi-core".nu-digi-core.path="../nu-digi-core"'
+```
+
+Report engine bugs and send engine changes to nu-digi-core. Both apps pick them up when their `rev` is bumped.
+
 The CLI can generate the demo MIDI and render a file without opening a window:
 
 ```sh
@@ -88,7 +122,7 @@ nu-digi-studio --demo-midi demo.mid
 nu-digi-studio --render demo.mid GeneralMIDI.sf2 demo.wav
 ```
 
-The studio project stores its MIDI data as Standard MIDI File 0 or 1 with ticks-per-quarter timing. Tempo changes, MIDI channel events, and MIDI metadata are retained when saving. SysEx and escape events are preserved in MIDI files. Playback and WAV rendering process channel messages and the tempo map. SoundFonts are supplied separately.
+The project (`.nds`) stores its MIDI data as Standard MIDI File 0 or 1 with ticks-per-quarter timing. Tempo changes, MIDI channel events, and MIDI metadata are retained when saving. SysEx and escape events are preserved in MIDI files. Playback and WAV rendering process channel messages and the tempo map. SoundFonts are supplied separately.
 
 ## SoundFont effects
 
@@ -106,7 +140,7 @@ Track and mixer views show the instrument associated with each track’s initial
 
 Open **Playback → Virtual piano** or press **Ctrl+K**. The piano plays through the MIDI output chosen in the output selector, such as **Microsoft GS Wavetable Synth** on Windows or a hardware synth. With **Software SoundFont** selected, it plays through the loaded SF2. If no SF2 is loaded, the piano uses Microsoft GS Wavetable Synth when Windows provides it, and the status line says so. Song playback keeps its own output setting. On Windows, Nu-Digi-Studio selects Microsoft GS Wavetable Synth at startup, so the piano and song playback work without an SF2. It doesn't do this when the song opened at startup contains WAV clips, because GS can't play them. After that, the app remembers the output you last chose in the selector, including **Software SoundFont**, and starts with it next time. A remembered device that isn't connected falls back to software output. The piano and song playback share one connection to a MIDI output, so you can play along with the song on the same device. Some Windows drivers allow only one connection at a time, so a second one would fail with "device in use". Changing the output, loading an SF2, or clicking **Refresh** moves the piano to the new output and releases any held notes. The piano and MIDI controller audition the selected track’s channel, bank, and patch. The virtual piano has a pitch-bend slider, a Center button, and a modulation slider (CC1). Hardware pitch bend, modulation, sustain, and other MIDI channel messages are forwarded during live play and captured during recording. Controller notes play as soon as they arrive, even while a dialog is open. Changing the output, the controller, or the instrument it plays releases anything still held and recentres the bend and modulation sliders. Click a piano key or hold its printed computer key. The white keys are `qwertyuiop[]\`. Number keys `1–9` play the black keys from left to right. The left and right arrows move the keyboard by an octave. The chord indicator beside **Dock** shows the chord formed by the keys you hold, including notes held with the mouse.
 
-In **Track Mixer**, drag the Reverb, Chorus, or Delay slider on an individual track. These effects process SoundFont and WAV tracks before the master effects. Track effects are included in studio saves and GUI WAV exports.
+In **Track Mixer**, drag the Reverb, Chorus, or Delay slider on an individual track. These effects process SoundFont and WAV tracks before the master effects. Track effects are included in project saves and GUI WAV exports.
 
 
 ## Recording and metronome
@@ -164,9 +198,9 @@ The chord ruler above each beat ruler shows detected chord changes at their musi
 
 ### Group editing, patterns, and clip edits
 
-- In the piano roll, Shift-drag over notes to select a range, or Ctrl-click to toggle individual notes. Drag a selected note to move the group. Delete and Quantize affect the selection, and **Edit → Piano Roll → Set Selection Velocity** sets a shared velocity.
+- Group selection, cut/copy/paste and quantize are described under [Piano roll editing](#piano-roll-editing). **Edit → Piano Roll → Set Selection Velocity** sets a shared velocity.
 - Under **Edit → Patterns**, save the selected notes as a named pattern and insert copies at the playhead. Patterns are available for the current app session. Inserted notes are saved with the project. **Program Drum Steps** adds a 16-step kick, snare, and closed-hat pattern on a channel 10 track.
-- Under **Track → Audio**, edit a clip at the playhead to set sample-frame trim boundaries, fade lengths, and gain, or split the clip at the playhead. Use **Edit Clip Gain Automation** to enter source-frame and gain pairs. Gain interpolates between points during playback and export. The edits reference the original audio file. Newly saved projects use NDS format version 2; earlier projects can still be opened.
+- Under **Track → Audio**, edit a clip at the playhead to set sample-frame trim boundaries, fade lengths, and gain, or split the clip at the playhead. Use **Edit Clip Gain Automation** to enter source-frame and gain pairs. Gain interpolates between points during playback and export. The edits reference the original audio file. Projects are saved in NDS format version 3; versions 1 and 2 still open.
 
 ### Linked accompaniment
 
@@ -176,14 +210,20 @@ The link and part settings are stored in NDS version 3. The editor supports one 
 
 ### New song from a progression
 
-Choose **File → New Song from Progression**, select a genre and progression, then set the key, BPM, and repeats. The generator makes editable General MIDI tracks for drums, bass, pad, arpeggio, and rhythmic chord accompaniment. Genre settings shape the drum pattern, instruments, groove, and meter.
+Choose **File → New Song from Progression…**. Pick one of 25 presets or enter your own sequence in Roman numerals or chord names, including slash bass notes such as `C/E`. Roman numerals use major-scale degrees relative to the chosen tonic, with explicit accidentals for borrowed chords. Use spaces, commas or bars between chords. Each chord occupies one 4/4 bar.
+
+Choose a tonic and one of ten styles, from Pop and Rock to Jazz swing, Reggae and Latin, then set BPM and repeats. The wizard creates editable MIDI tracks for drums, bass, pad, arpeggio, and rhythm keys. The style sets the groove, rhythm, and General MIDI patches, and the key signature follows the tonic quality after the opening chord.
+
+### New song from a genre template
+
+Choose **File → New Song from Genre Template…** for the genre builder. Select a genre and progression, then set the key, BPM, and repeats. Genre settings shape the drum pattern, instruments, groove, and meter.
 
 Roman numerals are relative to the selected key. Try `I V vi IV`, `V7/V V7 I`, or use spelled chords such as `Dm7 G7 Cmaj7:8`. A suffix such as `:8` sets the duration in quarter-note beats. A slash note such as `C/E` sets the bass note. For a voicing outside the built-in chord symbols, specify increasing semitone offsets from the root, for example `C[0+2+7+13]`. Use a GM SoundFont or MIDI output to hear the generated song.
 
 ### Offline VST2 and VST3 export
 
-Studio can render through one installed VST effect or instrument in a separate
-Python host process. This does not require Python for regular Studio playback
+Nu-Digi-Studio can render through one installed VST effect or instrument in a separate
+Python host process. This does not require Python for regular playback
 or exports. Use Python 3.12 x64 with a DawDreamer 0.9.0 wheel and NumPy. For
 example, create a virtual environment and install the host dependencies:
 
@@ -194,7 +234,7 @@ python -m pip --python .vst-host install dawdreamer==0.9.0 numpy
 
 Set `NU_DIGI_STUDIO_VST_PYTHON` to the absolute path to
 `.vst-host/Scripts/python.exe` on Windows or `.vst-host/bin/python` on Linux
-before launching Studio. The host and plug-in must be built for the same OS and
+before launching Nu-Digi-Studio. The host and plug-in must be built for the same OS and
 architecture. Use a VST2 DLL on Windows or shared object on Linux, or select a
 VST3 bundle. The installed DawDreamer build must support the selected format.
 
@@ -206,7 +246,7 @@ VST3 bundle. The installed DawDreamer build must support the selected format.
   WAV into the project to use it as a track. This export uses the instrument's
   default configuration.
 - Each export writes a 44.1 kHz stereo, 16-bit WAV. Offline export has a
-  ten-minute length limit. Studio also exposes
+  ten-minute length limit. The app also exposes
   `--vst-effect INPUT.wav PLUGIN OUTPUT.wav` and
   `--vst-instrument INPUT.mid PLUGIN OUTPUT.wav` for command-line use. The effect
   CLI expects 44.1 kHz stereo PCM16 input.
@@ -214,14 +254,14 @@ VST3 bundle. The installed DawDreamer build must support the selected format.
 Select a MIDI track and use **Track → Bounce MIDI through VST Instrument** to
 render just that track. Choose the installed instrument and the WAV destination.
 The bounce keeps the original song timing and adds a new audio track from the
-start of the project. Studio mutes the source MIDI track after a successful
+start of the project. The app mutes the source MIDI track after a successful
 render. Use Undo to remove the audio track and restore the MIDI track's original
 mute/solo settings. Keep the rendered WAV alongside the project. The plug-in is
 used during offline rendering; MIDI edits require a new bounce.
 
 ### WAV stem export
 
-Choose **File → Export WAV Stems** and select a destination folder. Studio creates
+Choose **File → Export WAV Stems** and select a destination folder. The app creates
 a new subfolder with one numbered stereo 44.1 kHz, 16-bit WAV for each audible
 MIDI or WAV track, including enabled accompaniment. Mute and solo apply. All
 stems start at project zero and have the same length. Track mixer settings
