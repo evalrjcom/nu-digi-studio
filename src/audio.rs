@@ -105,6 +105,7 @@ pub struct Progress {
     pub position: AtomicU64,
     pub done: AtomicBool,
     pub paused: AtomicBool,
+    loops: AtomicU64,
 }
 
 enum Backend {
@@ -126,10 +127,11 @@ pub struct PlaybackEdit {
 
 pub struct Playback {
     pub notes: Option<std::sync::mpsc::Sender<Packet>>,
-    pub edits: std::sync::mpsc::Sender<PlaybackEdit>,
+    edits: std::sync::mpsc::Sender<PlaybackEdit>,
     pub progress: Arc<Progress>,
     pub errors: std::sync::mpsc::Receiver<String>,
     backend: Backend,
+    audio_companion: Option<Box<Playback>>,
 }
 
 impl Drop for Playback {
@@ -444,6 +446,28 @@ impl Playback {
         matches!(self.backend, Backend::Software { .. })
     }
 
+    pub fn update(&self, update: PlaybackEdit) {
+        if let Some(audio) = &self.audio_companion {
+            let _ = audio.edits.send(PlaybackEdit {
+                timeline: update.timeline.wave_only(),
+                messages: Vec::new(),
+                reposition: update.reposition,
+            });
+        }
+        let _ = self.edits.send(update);
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.errors
+            .try_recv()
+            .ok()
+            .or_else(|| self.audio_companion.as_ref()?.errors.try_recv().ok())
+    }
+
+    pub fn has_audio_output(&self) -> bool {
+        self.is_software() || self.audio_companion.is_some()
+    }
+
     pub fn software(
         font: Option<&Arc<SoundFont>>,
         timeline: Timeline,
@@ -516,7 +540,11 @@ impl Playback {
                         let mut right = [0.0; 256];
                         for chunk in out.chunks_mut(channels * 256) {
                             let count = chunk.len() / channels;
+                            let before = renderer.frame;
                             renderer.render(&mut left[..count], &mut right[..count]);
+                            if renderer.looping && renderer.frame < before.saturating_add(count as u64) {
+                                state.loops.fetch_add(1, Ordering::Relaxed);
+                            }
                             for (index, frame) in chunk.chunks_exact_mut(channels).enumerate() {
                                 for (channel, sample) in frame.iter_mut().enumerate() {
                                     let value = match (channels, channel) {
@@ -534,7 +562,7 @@ impl Playback {
                         state.position.store(
                             (u128::from(renderer.frame) * 1_000_000 / u128::from(renderer.rate))
                                 as u64,
-                            Ordering::Relaxed,
+                            Ordering::Release,
                         );
                         state.done.store(
                             !renderer.looping && renderer.frame >= renderer.end_frame,
@@ -568,10 +596,30 @@ impl Playback {
             progress,
             errors,
             backend: Backend::Software { _stream: stream },
+            audio_companion: None,
         })
     }
 
-    pub fn hardware(connection: SharedMidiOut, timeline: Timeline, looping: bool) -> Result<Self> {
+    pub fn hardware(
+        connection: SharedMidiOut,
+        timeline: Timeline,
+        looping: bool,
+        output: Option<&SoundDevice>,
+        levels: Arc<crate::effects::Levels>,
+    ) -> Result<Self> {
+        let audio_companion = if timeline.audio_tracks.is_empty() {
+            None
+        } else {
+            Some(Box::new(Self::software(
+                None,
+                timeline.wave_only(),
+                looping,
+                output,
+                levels,
+                false,
+            )?))
+        };
+        let audio_clock = audio_companion.as_ref().map(|audio| audio.progress.clone());
         let (notes, note_rx) = std::sync::mpsc::channel::<Packet>();
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&stop);
@@ -594,10 +642,23 @@ impl Playback {
                 };
                 let mut timeline = timeline;
                 let mut origin = Instant::now();
-                let mut offset = 0;
+                let mut offset = 0_u64;
                 let mut index = 0;
+                let mut audio_loops = 0;
                 'play: while !cancelled.load(Ordering::Relaxed) {
-                    let mut elapsed = offset + origin.elapsed().as_micros() as u64;
+                    let mut elapsed = if let Some(clock) = &audio_clock {
+                        // Schedule MIDI from the WAV sample clock to avoid drift across loops.
+                        let position = clock.position.load(Ordering::Acquire);
+                        let loops = clock.loops.load(Ordering::Relaxed);
+                        if loops != audio_loops {
+                            silence(&connection, &mut active);
+                            index = 0;
+                            audio_loops = loops;
+                        }
+                        position
+                    } else {
+                        offset.saturating_add(origin.elapsed().as_micros() as u64)
+                    };
                     // Live notes (virtual piano during playback/recording) go out immediately.
                     for packet in note_rx.try_iter() {
                         active[usize::from(packet.bytes[0] & 15)] = true;
@@ -643,6 +704,13 @@ impl Playback {
                         }
                         index += 1;
                     }
+                    if let Some(clock) = &audio_clock {
+                        if clock.done.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::park_timeout(Duration::from_millis(1));
+                        continue;
+                    }
                     if elapsed >= timeline.duration {
                         if !looping {
                             break;
@@ -669,6 +737,7 @@ impl Playback {
             edits,
             progress,
             errors,
+            audio_companion,
             backend: Backend::Hardware {
                 stop,
                 worker: Some(worker),

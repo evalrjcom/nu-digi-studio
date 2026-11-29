@@ -105,6 +105,17 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    pub fn wave_only(&self) -> Self {
+        Self {
+            audio_tracks: self.audio_tracks.clone(),
+            clips: self.clips.clone(),
+            instrument_tracks: Vec::new(),
+            buses: self.buses.clone(),
+            packets: Vec::new(),
+            duration: self.duration,
+        }
+    }
+
     pub fn seek(&mut self, offset: u64) {
         // Clamp a stale cue after edits shorten the arrangement.
         let offset = offset.min(self.duration);
@@ -1347,6 +1358,32 @@ fn riff_midi(bytes: &[u8]) -> io::Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_midi_audio_companion_keeps_only_pcm_and_transport() {
+        let mut timeline = Song::demo().timeline();
+        let wave = std::sync::Arc::new(crate::wave::Wave {
+            path: std::path::PathBuf::new(),
+            rate: 44100,
+            samples: vec![[0.; 2]; 4],
+            peaks: vec![0.],
+        });
+        let clip = crate::wave::Clip::new(0, wave);
+        timeline.audio_tracks.push(0);
+        timeline.clips.push(crate::wave::PlaybackClip {
+            track: 0,
+            micros: -12,
+            wave: clip.wave,
+            edit: clip.edit,
+        });
+        let audio = timeline.wave_only();
+        assert_eq!(audio.duration, timeline.duration);
+        assert_eq!(audio.clips[0].micros, -12);
+        assert_eq!(audio.audio_tracks, vec![0]);
+        assert!(audio.packets.is_empty());
+        assert!(audio.instrument_tracks.is_empty());
+        assert!(!timeline.packets.is_empty());
+    }
 
     #[test]
     fn punch_clears_notes_starting_inside_and_cuts_notes_held_into_the_range() {

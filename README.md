@@ -51,7 +51,7 @@ For longer songs, set **First beat** to move horizontally and **Top key** to cha
 
 When an ORC contains an embedded WAVE form, **File → Open** places its audio exactly where Digital Orchestrator played it. The private `voyl` chunk divides the audio pool into blocks and stores, for each audio track, the sequence of silences and blocks from the start of the song. The importer reads that table and puts each clip on its designated audio track, such as *Clean Gtr*, *Dirt Gtr*, and *Lead Gtr*, at its recorded time to the sample. Blocks that continue one recording become one clip, so a part with gaps appears as several clips on the same track. If the file has more audio lanes than audio tracks, the extra lanes get **ORC audio lane N** tracks. Each lane's ORC volume and pan carry over to the track mixer. If the placement table cannot be read, the whole pool is put on one **ORC audio pool** track at the start and the status line says so. Clips are trimmed views of the shared pool, so no audio is copied.
 
-**File → Import ORC Audio Pool** adds an ORC's audio to an existing project at the playhead, one track per audio lane, keeping the clips' relative timing. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
+**File → Add Audio from ORC** adds an ORC's audio to an existing project at the playhead, one track per audio lane, keeping the clips' relative timing. Opening a complete ORC already loads its embedded audio. With a MIDI output selected (including Microsoft GS), Studio plays WAV tracks through **Audio device** at the same time. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
 
 ### Digital Orchestrator export
 

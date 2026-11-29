@@ -498,7 +498,7 @@ impl Ui {
             ("File/Save Project As…", None, Action::SaveAs),
             ("File/Save Project with Media…", None, Action::SaveWithMedia),
             ("File/Import WAV…", None, Action::ImportWave),
-            ("File/Import ORC Audio Pool…", None, Action::ImportOrcPool),
+            ("File/Add Audio from ORC…", None, Action::ImportOrcPool),
             ("File/Export MIDI…", None, Action::ExportMidi),
             (
                 "File/Export ORC (Digital Orchestrator)…",
@@ -2135,7 +2135,7 @@ fn live_edit(model: &mut Model, messages: Vec<song::Packet>, rebuild: bool) {
         messages.extend(chase.packets);
     }
     model.tick_at_time = Box::new(clock);
-    let _ = playback.edits.send(audio::PlaybackEdit {
+    playback.update(audio::PlaybackEdit {
         timeline,
         messages,
         reposition: rebuild.then_some(position),
@@ -2533,7 +2533,7 @@ fn apply(
             let mut chooser =
                 dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseMultiFile);
             chooser.set_title(if pool {
-                "Import ORC Audio Pool"
+                "Add Audio from ORC"
             } else {
                 "Import WAV"
             });
@@ -3513,22 +3513,22 @@ fn apply(
                 );
             }
             let looping = ui.looping.value() && model.recording.is_none();
+            let device = ui
+                .audio_device
+                .value()
+                .checked_sub(1)
+                .and_then(|index| model.sound_devices.get(index as usize));
             model.playback = Some(if ui.output.value() > 0 {
-                if !timeline.audio_tracks.is_empty() {
-                    return Err(
-                        "Select software audio output to play this project’s WAV tracks.".into(),
-                    );
-                }
                 let connection = midi_connection(model, ui.output.value() as usize - 1)?;
-                audio::Playback::hardware(connection, timeline, looping)?
+                audio::Playback::hardware(
+                    connection,
+                    timeline,
+                    looping,
+                    device,
+                    model.effects.clone(),
+                )?
             } else {
                 let font = model.font.as_ref();
-                let index = ui.audio_device.value();
-                let device = if index > 0 {
-                    model.sound_devices.get((index - 1) as usize)
-                } else {
-                    None
-                };
                 audio::Playback::software(
                     font,
                     timeline,
@@ -4537,8 +4537,11 @@ fn main() {
                 }
             }
         }
-        let refresh_meters =
-            model.mixer && model.playback.as_ref().is_some_and(|p| p.is_software());
+        let refresh_meters = model.mixer
+            && model
+                .playback
+                .as_ref()
+                .is_some_and(audio::Playback::has_audio_output);
         if model.recording.is_some() {
             let model = &mut *model;
             if let Some(recorder) = &model.audio_recorder {
@@ -4600,7 +4603,7 @@ fn main() {
             if ui.clock.label() != label {
                 ui.clock.set_label(&label);
             }
-            if let Ok(error) = playback.errors.try_recv() {
+            if let Some(error) = playback.take_error() {
                 model.playback = None;
                 ui.status.set_label(&error);
             } else if playback.progress.done.load(Ordering::Relaxed) {
