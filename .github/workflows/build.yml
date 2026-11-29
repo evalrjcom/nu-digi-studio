@@ -48,6 +48,16 @@ jobs:
           rustup component add rustfmt clippy
           rustc --version
           cmake --version
+      - name: Work around fltk-sys static-CRT CMake bug
+        if: matrix.rustflags != ''
+        shell: bash
+        # cfltk sets CMAKE_MSVC_RUNTIME_LIBRARY to "MultiThreaded$<$<CONFIG:Release>:Release>",
+        # which expands to the invalid "MultiThreadedRelease". The static CRT is "MultiThreaded".
+        run: |
+          cargo fetch --locked
+          lists=$(cargo metadata --locked --format-version 1 | python -c "import json,sys,os; m=json.load(sys.stdin); print(next(os.path.join(os.path.dirname(p['manifest_path']),'cfltk','CMakeLists.txt') for p in m['packages'] if p['name']=='fltk-sys'))")
+          sed -i 's/"MultiThreaded\$<\$<CONFIG:Release>:Release>"/"MultiThreaded"/' "$lists"
+          grep -q 'CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")' "$lists" || { echo "::error::fltk-sys CMake workaround did not apply"; exit 1; }
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
