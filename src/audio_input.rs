@@ -9,7 +9,7 @@
 use crate::song::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::{
-    io::BufWriter,
+    io::{BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
@@ -30,26 +30,245 @@ const UNSET: i64 = i64::MIN;
 pub struct InputDevice {
     pub device: cpal::Device,
     pub name: String,
+    /// IMPROVEMENT: position among devices with the same name, so two identical
+    /// interfaces stay distinguishable (cpal 0.15 exposes no stable device id).
+    pub ordinal: usize,
     pub channels: u16,
 }
 
 /// Lists capture devices that report a usable default configuration.
 pub fn input_devices() -> Result<Vec<InputDevice>> {
-    let mut devices = Vec::new();
+    let mut devices: Vec<InputDevice> = Vec::new();
     for device in cpal::default_host().input_devices()? {
         let Ok(name) = device.name() else { continue };
         let Ok(config) = device.default_input_config() else {
             continue;
         };
         if config.channels() > 0 {
+            let ordinal = devices.iter().filter(|other| other.name == name).count();
             devices.push(InputDevice {
                 channels: config.channels(),
                 device,
                 name,
+                ordinal,
             });
         }
     }
     Ok(devices)
+}
+
+/// Finds the device chosen earlier by name and ordinal.
+pub fn find_input(name: &str, ordinal: usize) -> Result<InputDevice> {
+    input_devices()?
+        .into_iter()
+        .find(|device| device.name == name && device.ordinal == ordinal)
+        .ok_or_else(|| "The audio input is no longer available. Refresh Devices.".into())
+}
+
+/// Settings key for a device's latency compensation.
+pub fn latency_key(name: &str, ordinal: usize) -> String {
+    format!("input-latency-ms.{name}#{ordinal}")
+}
+
+/// IMPROVEMENT: a capture stream that only measures level, so input gain can be set
+/// before and during the count-in. It is closed while a take records the device.
+pub struct InputMeter {
+    _stream: cpal::Stream,
+    peak: Arc<AtomicU32>,
+}
+
+impl InputMeter {
+    pub fn start(device: &cpal::Device, routing: Routing) -> Result<Self> {
+        let supported = input_config(device, routing)?;
+        let channels = usize::from(supported.channels());
+        let peak = Arc::new(AtomicU32::new(0));
+        let shared = peak.clone();
+        let stream = build_input(device, &supported, move |data| {
+            let mut level = 0.0_f32;
+            for frame in data.chunks_exact(channels) {
+                for &sample in &frame[routing.first()..routing.first() + routing.width()] {
+                    level = level.max(sample.abs());
+                }
+            }
+            if level > f32::from_bits(shared.load(Ordering::Relaxed)) {
+                shared.store(level.to_bits(), Ordering::Relaxed);
+            }
+        })?;
+        Ok(Self {
+            _stream: stream,
+            peak,
+        })
+    }
+
+    /// Peak level since the last call.
+    pub fn take_peak(&self) -> f32 {
+        f32::from_bits(self.peak.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// Peak as dBFS text for meters and status lines.
+pub fn dbfs(peak: f32) -> String {
+    if peak >= 1.0 {
+        "CLIP".into()
+    } else {
+        format!("{:.0} dBFS", 20.0 * peak.max(1e-5).log10())
+    }
+}
+
+/// Frames before the test click, to settle both streams and measure the noise floor.
+const CLICK_DELAY_MICROS: i64 = 500_000;
+const CLICK_MICROS: i64 = 10_000;
+/// Longest round trip accepted as a measurement rather than a missed click.
+const MAX_LATENCY_MICROS: i64 = 1_000_000;
+
+/// Finds the click in `samples` (mono, `rate`), whose first sample was captured at
+/// `first` micros, emitted at `click` micros on the same clock. Returns the round trip.
+fn detect_click(samples: &[f32], rate: u32, first: i64, click: i64) -> Option<u64> {
+    let time = |index: usize| first + (index as i64) * 1_000_000 / i64::from(rate.max(1));
+    let before = samples
+        .iter()
+        .enumerate()
+        .take_while(|&(index, _)| time(index) < click)
+        .fold(0.0_f32, |floor, (_, sample)| floor.max(sample.abs()));
+    let threshold = (before * 4.0).max(0.05);
+    let (index, _) = samples
+        .iter()
+        .enumerate()
+        .skip_while(|&(index, _)| time(index) < click)
+        .find(|(_, sample)| sample.abs() > threshold)?;
+    let latency = time(index) - click;
+    (0..=MAX_LATENCY_MICROS)
+        .contains(&latency)
+        .then_some(latency as u64)
+}
+
+/// IMPROVEMENT: measures round-trip latency by playing a click on `output` and listening
+/// for it on `input`. Both are timed on the clock recording uses, so the result is the
+/// compensation a take needs: output buffering plus capture delay. Blocks for ~1.6 s.
+pub fn measure_latency(
+    input: &cpal::Device,
+    routing: Routing,
+    output: Option<&cpal::Device>,
+) -> Result<u64> {
+    let host = cpal::default_host();
+    let default;
+    let output = match output {
+        Some(device) => device,
+        None => {
+            default = host
+                .default_output_device()
+                .ok_or("No audio output is available for the test click.")?;
+            &default
+        }
+    };
+    let origin = Instant::now();
+    let supported = input_config(input, routing)?;
+    let in_rate = supported.sample_rate().0;
+    let channels = usize::from(supported.channels());
+    let capacity = in_rate as usize * 3;
+    let captured = Arc::new(std::sync::Mutex::new((
+        Vec::<f32>::with_capacity(capacity),
+        UNSET,
+    )));
+    let sink = captured.clone();
+    let _input = build_input(input, &supported, move |data| {
+        // A measurement, not a take: a missed lock only skips one buffer.
+        let Ok(mut guard) = sink.try_lock() else {
+            return;
+        };
+        let (samples, first) = &mut *guard;
+        if *first == UNSET {
+            let buffered = (data.len() / channels) as i64 * 1_000_000 / i64::from(in_rate);
+            *first = origin.elapsed().as_micros() as i64 - buffered;
+        }
+        for frame in data.chunks_exact(channels) {
+            if samples.len() == samples.capacity() {
+                return;
+            }
+            let picked = &frame[routing.first()..routing.first() + routing.width()];
+            samples.push(picked.iter().sum::<f32>() / picked.len() as f32);
+        }
+    })?;
+    let out_config = output.default_output_config()?;
+    let out_rate = out_config.sample_rate().0;
+    let out_channels = usize::from(out_config.channels()).max(1);
+    let click_at = Arc::new(AtomicI64::new(UNSET));
+    let emitted = click_at.clone();
+    let start_frame = (i64::from(out_rate) * CLICK_DELAY_MICROS / 1_000_000) as u64;
+    let length = (i64::from(out_rate) * CLICK_MICROS / 1_000_000) as u64;
+    let mut frame = 0_u64;
+    let mut render = move |data: &mut [f32]| {
+        let now = origin.elapsed().as_micros() as i64;
+        for (index, out) in data.chunks_mut(out_channels).enumerate() {
+            let position = frame + index as u64;
+            if position == start_frame {
+                emitted.store(
+                    now + index as i64 * 1_000_000 / i64::from(out_rate),
+                    Ordering::Relaxed,
+                );
+            }
+            // A 1 kHz burst with a fast decay: easy to detect, short enough to be precise.
+            let value = if (start_frame..start_frame + length).contains(&position) {
+                let t = (position - start_frame) as f32 / out_rate as f32;
+                0.8 * (std::f32::consts::TAU * 1000.0 * t).sin() * (-t * 300.0).exp()
+            } else {
+                0.0
+            };
+            out.fill(value);
+        }
+        frame += (data.len() / out_channels) as u64;
+    };
+    let config: cpal::StreamConfig = out_config.config();
+    let error = |error| eprintln!("Latency test output error: {error}");
+    macro_rules! convert {
+        ($sample:ty) => {{
+            let mut scratch = vec![0.0_f32; BUFFER_SAMPLES];
+            output.build_output_stream(
+                &config,
+                move |data: &mut [$sample], _: &cpal::OutputCallbackInfo| {
+                    for part in data.chunks_mut(BUFFER_SAMPLES / out_channels * out_channels) {
+                        let scratch = &mut scratch[..part.len()];
+                        render(scratch);
+                        for (out, &value) in part.iter_mut().zip(scratch.iter()) {
+                            *out = <$sample as cpal::Sample>::from_sample(value);
+                        }
+                    }
+                },
+                error,
+                None,
+            )
+        }};
+    }
+    let stream = match out_config.sample_format() {
+        cpal::SampleFormat::F32 => output.build_output_stream(
+            &config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| render(data),
+            error,
+            None,
+        ),
+        cpal::SampleFormat::I16 => convert!(i16),
+        cpal::SampleFormat::U16 => convert!(u16),
+        cpal::SampleFormat::I32 => convert!(i32),
+        cpal::SampleFormat::F64 => convert!(f64),
+        other => return Err(format!("Unsupported output sample format {other}.").into()),
+    }?;
+    stream.play()?;
+    thread::sleep(std::time::Duration::from_millis(1600));
+    drop(stream);
+    drop(_input);
+    let click = click_at.load(Ordering::Relaxed);
+    let guard = captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (samples, first) = &*guard;
+    if click == UNSET || *first == UNSET {
+        return Err("The test click could not be played or recorded.".into());
+    }
+    detect_click(samples, in_rate, *first, click).ok_or_else(|| {
+        "No click was heard. Loop the output into the selected input, or hold the microphone \
+         near a speaker, and raise the volume."
+            .into()
+    })
 }
 
 /// Which device channels a take records. Channels are zero-based.
@@ -225,6 +444,125 @@ impl Drop for Feed {
     }
 }
 
+/// Builds and starts an input stream that hands `f32` samples to `process`.
+/// Integer formats are converted in bounded chunks through a scratch buffer that is
+/// allocated once, so the driver callback itself never allocates.
+fn build_input(
+    device: &cpal::Device,
+    supported: &cpal::SupportedStreamConfig,
+    mut process: impl FnMut(&[f32]) + Send + 'static,
+) -> Result<cpal::Stream> {
+    let config: cpal::StreamConfig = supported.config();
+    let channels = usize::from(supported.channels()).max(1);
+    let chunk = (BUFFER_SAMPLES / channels).max(1) * channels;
+    let error = |error| eprintln!("Audio input error: {error}");
+    macro_rules! convert {
+        ($sample:ty) => {{
+            let mut scratch: Vec<f32> = Vec::with_capacity(chunk);
+            device.build_input_stream(
+                &config,
+                move |data: &[$sample], _: &cpal::InputCallbackInfo| {
+                    for part in data.chunks(chunk) {
+                        scratch.clear();
+                        scratch.extend(
+                            part.iter()
+                                .map(|&s| <f32 as cpal::FromSample<$sample>>::from_sample_(s)),
+                        );
+                        process(&scratch);
+                    }
+                },
+                error,
+                None,
+            )
+        }};
+    }
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            &config,
+            move |data: &[f32], _: &cpal::InputCallbackInfo| process(data),
+            error,
+            None,
+        ),
+        cpal::SampleFormat::I16 => convert!(i16),
+        cpal::SampleFormat::U16 => convert!(u16),
+        cpal::SampleFormat::I32 => convert!(i32),
+        cpal::SampleFormat::I8 => convert!(i8),
+        cpal::SampleFormat::U8 => convert!(u8),
+        cpal::SampleFormat::F64 => convert!(f64),
+        other => return Err(format!("Unsupported input sample format {other}.").into()),
+    }
+    .map_err(|error| format!("Could not open the audio input: {error}"))?;
+    stream
+        .play()
+        .map_err(|error| format!("Could not start the audio input: {error}"))?;
+    Ok(stream)
+}
+
+/// Checks a device's default configuration against the requested routing.
+fn input_config(device: &cpal::Device, routing: Routing) -> Result<cpal::SupportedStreamConfig> {
+    let supported = device.default_input_config()?;
+    let channels = usize::from(supported.channels());
+    if channels == 0 || channels > 256 {
+        return Err("The audio input reports an unusable channel count.".into());
+    }
+    if routing.first() + routing.width() > channels {
+        return Err("The selected input channels are not available on this device.".into());
+    }
+    Ok(supported)
+}
+
+/// Streams 32-bit float PCM to a WAV file in whole buffers.
+/// IMPROVEMENT: replaces per-sample `hound` writes; sizes are patched in on finish.
+struct FloatWav {
+    file: BufWriter<std::fs::File>,
+    channels: u16,
+    bytes: Vec<u8>,
+}
+
+impl FloatWav {
+    fn new(file: std::fs::File, channels: u16, rate: u32) -> std::io::Result<Self> {
+        let mut file = BufWriter::with_capacity(1 << 20, file);
+        let align = u32::from(channels) * 4;
+        let mut header = Vec::with_capacity(44);
+        header.extend(b"RIFF\0\0\0\0WAVEfmt ");
+        header.extend(16_u32.to_le_bytes());
+        header.extend(3_u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+        header.extend(channels.to_le_bytes());
+        header.extend(rate.to_le_bytes());
+        header.extend((rate * align).to_le_bytes());
+        header.extend((align as u16).to_le_bytes());
+        header.extend(32_u16.to_le_bytes());
+        header.extend(b"data\0\0\0\0");
+        file.write_all(&header)?;
+        Ok(Self {
+            file,
+            channels,
+            bytes: Vec::with_capacity(BUFFER_SAMPLES * 4),
+        })
+    }
+
+    fn write(&mut self, samples: &[f32]) -> std::io::Result<()> {
+        self.bytes.clear();
+        for sample in samples {
+            self.bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        self.file.write_all(&self.bytes)
+    }
+
+    /// Patches the RIFF and data sizes and syncs the file to disk.
+    fn finish(mut self, frames: u64) -> std::io::Result<()> {
+        let data = u32::try_from(frames * u64::from(self.channels) * 4)
+            .map_err(|_| std::io::Error::other("audio take exceeds the WAV size limit"))?;
+        self.file.flush()?;
+        let mut file = self.file.into_inner().map_err(|error| error.into_error())?;
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&(36 + data).to_le_bytes())?;
+        file.seek(SeekFrom::Start(40))?;
+        file.write_all(&data.to_le_bytes())?;
+        file.sync_all()
+    }
+}
+
 impl AudioRecorder {
     /// Opens `device`, starts capture, and timestamps the first sample against `origin`.
     pub fn start(
@@ -233,24 +571,11 @@ impl AudioRecorder {
         folder: &Path,
         origin: Instant,
     ) -> Result<Self> {
-        let supported = device.default_input_config()?;
+        let supported = input_config(device, routing)?;
         let channels = usize::from(supported.channels());
-        if channels == 0 || channels > 256 {
-            return Err("The audio input reports an unusable channel count.".into());
-        }
-        if routing.first() + routing.width() > channels {
-            return Err("The selected input channels are not available on this device.".into());
-        }
         let rate = supported.sample_rate().0;
-        let config: cpal::StreamConfig = supported.config();
         let (path, file) = create_take(folder)?;
-        let spec = hound::WavSpec {
-            channels: routing.width() as u16,
-            sample_rate: rate,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        };
-        let mut wav = match hound::WavWriter::new(BufWriter::new(file), spec) {
+        let mut wav = match FloatWav::new(file, routing.width() as u16, rate) {
             Ok(wav) => wav,
             Err(error) => {
                 let _ = std::fs::remove_file(&path);
@@ -276,24 +601,21 @@ impl AudioRecorder {
                 let mut written = 0_u64;
                 let mut truncated = false;
                 let failed =
-                    |error: hound::Error| format!("Writing the audio take failed: {error}");
+                    |error: std::io::Error| format!("Writing the audio take failed: {error}");
                 // Ends when the stream, and with it the callback's sender, is dropped.
-                for buffer in full_rx {
+                for mut buffer in full_rx {
                     let frames = buffer.len() as u64 / width;
                     let keep = frames.min(MAX_FRAMES - written);
-                    for &sample in &buffer[..(keep * width) as usize] {
-                        wav.write_sample(sample).map_err(failed)?;
-                    }
+                    wav.write(&buffer[..(keep * width) as usize])
+                        .map_err(failed)?;
                     written += keep;
                     truncated |= keep < frames;
-                    let mut buffer = buffer;
                     buffer.clear();
                     let _ = free_tx.try_send(buffer);
                 }
-                wav.finalize().map_err(failed)?;
+                wav.finish(written).map_err(failed)?;
                 Ok((written, truncated))
             })?;
-
         let mut feed = Feed {
             current: None,
             full_tx,
@@ -304,67 +626,13 @@ impl AudioRecorder {
             rate,
             origin,
         };
-        let mut process = move |data: &[f32]| feed.push(data);
-        let error = |error| eprintln!("Audio input error: {error}");
-        macro_rules! stream {
-            ($sample:ty) => {{
-                let mut scratch: Vec<f32> = Vec::with_capacity(BUFFER_SAMPLES);
-                device.build_input_stream(
-                    &config,
-                    move |data: &[$sample], _: &cpal::InputCallbackInfo| {
-                        for chunk in data.chunks(BUFFER_SAMPLES / channels.max(1) * channels.max(1))
-                        {
-                            scratch.clear();
-                            scratch.extend(
-                                chunk
-                                    .iter()
-                                    .map(|&s| <f32 as cpal::FromSample<$sample>>::from_sample_(s)),
-                            );
-                            process(&scratch);
-                        }
-                    },
-                    error,
-                    None,
-                )
-            }};
-        }
-        let built = match supported.sample_format() {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                &config,
-                move |data: &[f32], _: &cpal::InputCallbackInfo| process(data),
-                error,
-                None,
-            ),
-            cpal::SampleFormat::I16 => stream!(i16),
-            cpal::SampleFormat::U16 => stream!(u16),
-            cpal::SampleFormat::I32 => stream!(i32),
-            cpal::SampleFormat::I8 => stream!(i8),
-            cpal::SampleFormat::U8 => stream!(u8),
-            cpal::SampleFormat::F64 => stream!(f64),
-            other => {
-                // Close the queue first so the writer thread can exit.
-                drop(process);
-                let _ = writer.join();
-                let _ = std::fs::remove_file(&path);
-                return Err(format!("Unsupported input sample format {other}.").into());
-            }
-        };
-        let stream = match built.and_then(|stream| {
-            stream
-                .play()
-                .map(|_| stream)
-                .map_err(|error| cpal::BuildStreamError::BackendSpecific {
-                    err: cpal::BackendSpecificError {
-                        description: error.to_string(),
-                    },
-                })
-        }) {
+        let stream = match build_input(device, &supported, move |data| feed.push(data)) {
             Ok(stream) => stream,
             Err(error) => {
                 // The callback (and its sender) were dropped, so the writer exits.
                 let _ = writer.join();
                 let _ = std::fs::remove_file(&path);
-                return Err(format!("Could not open the audio input: {error}").into());
+                return Err(error);
             }
         };
         Ok(Self {
@@ -379,6 +647,11 @@ impl AudioRecorder {
     /// Peak level since the last call, from 0.0 to 1.0 (or above when clipping).
     pub fn take_peak(&self) -> f32 {
         f32::from_bits(self.shared.peak.swap(0, Ordering::Relaxed))
+    }
+
+    /// Peak level without resetting it, for a second display of the same reading.
+    pub fn peek_peak(&self) -> f32 {
+        f32::from_bits(self.shared.peak.load(Ordering::Relaxed))
     }
 
     pub fn finish(mut self) -> Result<AudioTake> {
@@ -462,6 +735,39 @@ pub fn place_take(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_is_found_after_the_noise_floor_and_bounded() {
+        let rate = 1000; // 1 ms per sample keeps the arithmetic readable
+        let mut samples = vec![0.01_f32; 2000];
+        samples[700] = 0.6; // echo of the click played at 500 ms
+                            // Recording started 100 ms before the clock origin's 0.
+        assert_eq!(
+            detect_click(&samples, rate, -100_000, 500_000),
+            Some(100_000)
+        );
+        // Silence: nothing above the 0.05 floor.
+        assert_eq!(detect_click(&[0.0; 2000], rate, 0, 500_000), None);
+        // A loud pre-click floor raises the threshold above a weak echo.
+        let mut noisy = vec![0.2_f32; 2000];
+        noisy[900] = 0.5;
+        assert_eq!(detect_click(&noisy, rate, 0, 500_000), None);
+        noisy[900] = 0.9;
+        assert_eq!(detect_click(&noisy, rate, 0, 500_000), Some(400_000));
+    }
+
+    #[test]
+    fn float_wav_writer_output_reopens_with_headroom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("take.wav");
+        let mut wav = FloatWav::new(std::fs::File::create(&path).unwrap(), 2, 48_000).unwrap();
+        wav.write(&[0.25, -0.25, 2.0, -3.0]).unwrap();
+        wav.write(&[0.5, 0.5]).unwrap();
+        wav.finish(3).unwrap();
+        let wave = crate::wave::Wave::open(&path).unwrap();
+        assert_eq!(wave.rate, 48_000);
+        assert_eq!(wave.samples, vec![[0.25, -0.25], [2.0, -3.0], [0.5, 0.5]]);
+    }
 
     #[test]
     fn routing_lists_pairs_then_single_channels() {

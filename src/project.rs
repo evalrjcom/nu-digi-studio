@@ -118,6 +118,13 @@ fn save_with_references(
 }
 
 pub fn open(path: &Path) -> Result<Song> {
+    open_with(path, &mut |_| true)
+}
+
+/// Opens a project, asking `allow_external` before loading audio that lies outside the
+/// project's folder. The callback runs at most once per project; refusing cancels opening.
+/// IMPROVEMENT: a downloaded project can no longer silently read arbitrary local files.
+pub fn open_with(path: &Path, allow_external: &mut dyn FnMut(&Path) -> bool) -> Result<Song> {
     let file = std::fs::read(path)?;
     let (version, mut input) = if let Some(input) = file.strip_prefix(MAGIC) {
         (3, input)
@@ -130,6 +137,8 @@ pub fn open(path: &Path) -> Result<Song> {
     };
     let mut song = Song::decode(read_blob(&mut input)?)?;
     let root = path.parent().unwrap_or(Path::new("."));
+    let folder = root.canonicalize()?;
+    let mut external: Option<bool> = None;
     let mut media = HashMap::new();
     for track in &mut song.tracks {
         let mut settings = [0; 9];
@@ -169,6 +178,12 @@ pub fn open(path: &Path) -> Result<Song> {
                 None
             };
             let reference = root.join(std::str::from_utf8(read_blob(&mut input)?)?);
+            let inside = reference
+                .canonicalize()
+                .is_ok_and(|resolved| resolved.starts_with(&folder));
+            if !inside && !*external.get_or_insert_with(|| allow_external(&reference)) {
+                return Err("Opening cancelled: the project uses audio outside its folder.".into());
+            }
             let wave: &Arc<Wave> = match media.entry(reference.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
@@ -277,6 +292,45 @@ mod tests {
         assert_eq!(linked.parts[1].gate, 65);
         assert_eq!(linked.tracks(&reopened)[1].notes().len(), 3);
         assert_eq!(reopened.timeline().instrument_tracks.len(), 4);
+    }
+
+    #[test]
+    fn audio_outside_the_project_folder_needs_consent() {
+        let media = tempfile::tempdir().unwrap();
+        let wav = media.path().join("outside.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 22050,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
+        for _ in 0..100 {
+            writer.write_sample(1000_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut song = Song::new();
+        let mut track = crate::song::Track::default();
+        track.clips.push(Clip::new(0, Wave::open(&wav).unwrap()));
+        song.tracks.push(track);
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().join("p.nds");
+        save(&song, &path).unwrap();
+        let mut asked = 0;
+        let refused = open_with(&path, &mut |_| {
+            asked += 1;
+            false
+        });
+        assert!(refused.is_err(), "refusal must cancel opening");
+        assert_eq!(asked, 1);
+        let mut asked = 0;
+        let allowed = open_with(&path, &mut |_| {
+            asked += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(asked, 1, "asked once per project, not per clip");
+        assert_eq!(allowed.tracks[1].clips.len(), 1);
     }
 
     #[test]

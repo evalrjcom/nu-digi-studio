@@ -353,6 +353,21 @@ pub(super) fn draw_tracks(frame: &Frame, model: &Model, preview: Option<WavePrev
             Align::Inside | Align::Left,
         );
     }
+    // FEATURE: punch range, as red edges joined by a band in the ruler.
+    if let Some((punch_in, punch_out)) = model.punch {
+        if punch_in < end && punch_out > start {
+            let a = pos(punch_in.max(start));
+            let b = pos(punch_out.min(end));
+            let red = Color::from_rgb(220, 70, 70);
+            draw::draw_rect_fill(a, y + RULER - 4, (b - a).max(1), 3, red);
+            draw::set_draw_color(red);
+            for (tick, x) in [(punch_in, a), (punch_out, b)] {
+                if (start..end).contains(&tick) {
+                    draw::draw_line(x, y + RULER - 4, x, y + h - 1);
+                }
+            }
+        }
+    }
     harmony::draw_ruler(frame, model, GUTTER);
     draw::pop_clip();
 }

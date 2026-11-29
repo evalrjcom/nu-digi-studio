@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! voyl   := 0x00 version:u8 block_count:vlq block{block_count} 0x00 lane_count:vlq lane{lane_count}
-//! block  := pool_frame:vlq frames:vlq peaks:vlq window:vlq peak{peaks}   ; peaks = frames / window + 1
+//! block  := pool_frame:vlq frames:vlq peaks:vlq window:vlq peak{peaks}   ; peaks ≈ frames / window + 1
 //! peak   := max:i16be min:i16be                                          ; overview only
 //! lane   := pair_count:vlq (gap:vlq block_ref:vlq){pair_count}
 //! ```
@@ -102,11 +102,15 @@ pub fn layout(voyl: &[u8], pool_frames: u32) -> Result<Layout, &'static str> {
         let frames = read.vlq()?;
         let peaks = read.vlq()?;
         let window = read.vlq()?;
-        if window == 0 || peaks != frames / window + 1 {
+        // FIX: shipped files store frames / window + 1 peaks; also accept the exact
+        // ceiling so a writer that omits the empty trailing peak is not rejected.
+        if window == 0 || !(frames.div_ceil(window)..=frames / window + 1).contains(&peaks) {
             return Err("voyl block overview does not match its length");
         }
         let end = start.checked_add(frames).ok_or("voyl block overflows")?;
-        if frames == 0 || end > pool_frames {
+        // FIX: an empty block is harmless (it is skipped when placed), so it no longer
+        // forces the whole file onto the unplaced fallback track.
+        if end > pool_frames {
             return Err("voyl block lies outside the audio pool");
         }
         read.skip(peaks as usize * 4)?;
@@ -139,6 +143,9 @@ pub fn layout(voyl: &[u8], pool_frames: u32) -> Result<Layout, &'static str> {
                 .ok_or("voyl lane refers to a missing block")?
                 .clone();
             let length = u64::from(block.end - block.start);
+            if length == 0 {
+                continue;
+            }
             match regions.last_mut() {
                 // Consecutive blocks of one recording are one clip.
                 Some(last)
@@ -354,6 +361,58 @@ mod tests {
         let mut bad = good.clone();
         bad[4] ^= 1;
         assert!(layout(&bad, 300).is_err());
+    }
+
+    #[test]
+    fn exact_ceiling_peaks_and_empty_blocks_are_accepted() {
+        // 200 frames: shipped writers store 3 peaks, an exact writer 2; an empty block stores 1.
+        let mut bytes = vec![0, 0x0b, 2];
+        for (start, frames, peaks) in [(0_u32, 200_u32, 2_u32), (200, 0, 1)] {
+            for value in [start, frames, peaks, 100] {
+                vlq(&mut bytes, value);
+            }
+            bytes.extend(std::iter::repeat_n(0, peaks as usize * 4));
+        }
+        bytes.extend([0, 1, 2, 0, 2, 3, 1]);
+        let layout = layout(&bytes, 200).unwrap();
+        assert_eq!(
+            layout.lanes,
+            vec![vec![Region {
+                at: 3,
+                frames: 0..200
+            }]]
+        );
+    }
+
+    #[test]
+    fn placement_table_after_the_audio_chunk_is_still_read() {
+        let pool: Vec<u8> = (0..300_i16).flat_map(|n| (n * 50).to_le_bytes()).collect();
+        let table = voyl(&[(0, 300)], &[&[(5, 1)]]);
+        let mut wave = Vec::from(*b"WAVE");
+        let mut chunk = |id: &[u8], body: &[u8]| {
+            wave.extend(id);
+            wave.extend((body.len() as u32).to_le_bytes());
+            wave.extend(body);
+            if body.len() % 2 == 1 {
+                wave.push(0);
+            }
+        };
+        chunk(
+            b"fmt ",
+            &[1, 0, 1, 0, 0x22, 0x56, 0, 0, 0x44, 0xac, 0, 0, 2, 0, 16, 0],
+        );
+        chunk(b"data", &pool);
+        chunk(b"voyl", &table);
+        let mut file = Vec::from(*b"RIFF");
+        file.extend((wave.len() as u32).to_le_bytes());
+        file.extend(wave);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late-voyl.orc");
+        std::fs::write(&path, file).unwrap();
+        let (wave, cache) = Wave::try_orc_pool_with_cache(&path).unwrap().unwrap();
+        assert_eq!(wave.samples.len(), 300);
+        assert_eq!(cache, table);
+        assert_eq!(layout(&cache, 300).unwrap().lanes[0][0].at, 5);
     }
 
     fn real_layout(var: &str) -> Option<(u32, Layout)> {

@@ -10,9 +10,12 @@ mod harmony;
 mod keyboard;
 mod mixer;
 mod orc;
+mod orc_export;
 mod project;
+mod punch;
 mod recording;
 mod rhythm;
+mod settings;
 mod song;
 mod song_builder;
 mod track_view;
@@ -62,6 +65,12 @@ struct GridPoint {
 #[derive(Clone, Copy)]
 enum Action {
     InputLatency,
+    PunchIn,
+    PunchOut,
+    PunchClear,
+    MeasureLatency,
+    AudioInputChanged,
+    CleanRecordings,
     ExportStems,
     ExportVstEffect,
     ExportVstInstrument,
@@ -90,6 +99,7 @@ enum Action {
     SaveWithMedia,
     Export,
     ExportMidi,
+    ExportOrc,
     ImportWave,
     ImportOrcPool,
     RepeatWave,
@@ -181,7 +191,13 @@ struct Model {
     record_lead: u64,
     record_audio_target: Option<usize>,
     audio_recorder: Option<audio_input::AudioRecorder>,
-    audio_inputs: Vec<(String, audio_input::Routing)>,
+    /// Punch range in ticks; recording into a track replaces only this stretch.
+    punch: Option<(Tick, Tick)>,
+    /// The punch range of the running take, in song micros.
+    record_punch: Option<std::ops::Range<u64>>,
+    audio_inputs: Vec<AudioChoice>,
+    input_meter: Option<audio_input::InputMeter>,
+    settings: settings::Settings,
     input_latency_ms: u32,
     count_beats: u8,
     count_sound: rhythm::Pattern,
@@ -251,7 +267,11 @@ impl Model {
             record_lead: 0,
             record_audio_target: None,
             audio_recorder: None,
+            punch: None,
+            record_punch: None,
             audio_inputs: Vec::new(),
+            input_meter: None,
+            settings: settings::Settings::load(),
             input_latency_ms: 0,
             count_beats: 0,
             count_sound: rhythm::Pattern::Click,
@@ -318,7 +338,32 @@ impl Model {
     }
     fn open(&mut self, path: PathBuf) -> song::Result<String> {
         let (song, status) = if project::is_project(&path) {
-            (project::open(&path)?, "Studio project opened.".into())
+            let key = format!(
+                "trusted-project.{}",
+                path.canonicalize()
+                    .unwrap_or_else(|_| path.clone())
+                    .display()
+            );
+            let trusted = self.settings.get(&key) == Some("1");
+            let mut approved = false;
+            let song = project::open_with(&path, &mut |media| {
+                approved = trusted
+                    || dialog::choice2_default(
+                        &format!(
+                            "This project uses audio outside its folder, for example:\n{}\n\nLoad audio from outside the project folder?",
+                            media.display()
+                        ),
+                        "Cancel",
+                        "Load",
+                        "",
+                    ) == Some(1);
+                approved
+            })?;
+            if approved && !trusted {
+                // Remember the answer so the user's own projects are not questioned again.
+                let _ = self.settings.set(&key, "1");
+            }
+            (song, "Studio project opened.".into())
         } else {
             Song::open_arrangement(&path)?
         };
@@ -396,6 +441,7 @@ struct Ui {
     audio_device: Choice,
     midi_input: Choice,
     audio_input: Choice,
+    input_level: fltk::misc::Progress,
     font: Frame,
     looping: fltk::button::ToggleButton,
     metronome: fltk::button::ToggleButton,
@@ -451,6 +497,11 @@ impl Ui {
             ("File/Import WAV…", None, Action::ImportWave),
             ("File/Import ORC Audio Pool…", None, Action::ImportOrcPool),
             ("File/Export MIDI…", None, Action::ExportMidi),
+            (
+                "File/Export ORC (Digital Orchestrator)…",
+                None,
+                Action::ExportOrc,
+            ),
             (
                 "File/Export through VST/Effect…",
                 None,
@@ -656,6 +707,27 @@ impl Ui {
             ("Playback/Load SoundFont…", None, Action::LoadFont),
             ("Playback/Refresh Devices", None, Action::Refresh),
             ("Playback/Audio input latency…", None, Action::InputLatency),
+            (
+                "Track/Punch/Set Punch In at Playhead",
+                None,
+                Action::PunchIn,
+            ),
+            (
+                "Track/Punch/Set Punch Out at Playhead",
+                None,
+                Action::PunchOut,
+            ),
+            ("Track/Punch/Clear Punch Range", None, Action::PunchClear),
+            (
+                "Playback/Measure audio input latency",
+                None,
+                Action::MeasureLatency,
+            ),
+            (
+                "File/Clean Up Unused Recordings…",
+                None,
+                Action::CleanRecordings,
+            ),
         ] {
             menu_item(&mut menu, path, key, tx, action);
         }
@@ -876,12 +948,22 @@ impl Ui {
         toggle_editor.add_choice("Split view|Full track view|Full piano roll|Track mixer");
         toggle_editor.set_value(0);
         toggle_editor.emit(tx, Action::ToggleEditor);
-        let mut audio_input = Choice::new(606, 7, 185, 28, None);
+        let mut audio_input = Choice::new(606, 5, 185, 24, None);
         audio_input.add_choice("Audio input…");
         audio_input.set_value(0);
         audio_input.set_tooltip(
             "Choose a microphone or audio-interface input, then press Record to capture a WAV take.",
         );
+        audio_input.emit(tx, Action::AudioInputChanged);
+        // IMPROVEMENT: live input level, shown whenever an audio input is selected.
+        let mut input_level = fltk::misc::Progress::new(606, 30, 185, 5, None);
+        input_level.set_minimum(0.0);
+        input_level.set_maximum(100.0);
+        input_level.set_value(0.0);
+        input_level.set_color(Color::from_rgb(30, 34, 42));
+        input_level.set_selection_color(Color::from_rgb(70, 190, 110));
+        input_level.set_frame(fltk::enums::FrameType::FlatBox);
+        input_level.set_tooltip("Input level of the selected audio input");
         let mut midi_input = Choice::new(797, 7, 168, 28, None);
         midi_input.add_choice("MIDI input…");
         midi_input.set_value(0);
@@ -1051,6 +1133,7 @@ impl Ui {
             audio_device,
             midi_input,
             audio_input,
+            input_level,
             font,
             looping,
             metronome,
@@ -1369,6 +1452,49 @@ impl Ui {
         Ok(())
     }
 
+    fn audio_choice(&self, model: &Model) -> Option<AudioChoice> {
+        self.audio_input
+            .value()
+            .checked_sub(1)
+            .and_then(|index| model.audio_inputs.get(index as usize))
+            .cloned()
+    }
+
+    /// Reopens the level meter for the selected input and loads its saved latency.
+    fn restart_meter(&mut self, model: &mut Model) -> song::Result<()> {
+        model.input_meter = None;
+        self.input_level.set_value(0.0);
+        let Some((name, ordinal, routing)) = self.audio_choice(model) else {
+            return Ok(());
+        };
+        model.input_latency_ms = model
+            .settings
+            .get_u32(&audio_input::latency_key(&name, ordinal))
+            .filter(|ms| *ms <= 1000)
+            .unwrap_or(0);
+        if model.audio_recorder.is_none() {
+            let device = audio_input::find_input(&name, ordinal)?;
+            model.input_meter = Some(audio_input::InputMeter::start(&device.device, routing)?);
+        }
+        Ok(())
+    }
+
+    /// Maps a peak to the meter: -60 dBFS..0 dBFS fills the bar, red when clipping.
+    fn show_level(&mut self, peak: f32) {
+        let db = 20.0 * peak.max(1e-6).log10();
+        let value = f64::from(((db + 60.0) / 60.0 * 100.0).clamp(0.0, 100.0));
+        self.input_level.set_selection_color(if peak >= 1.0 {
+            Color::Red
+        } else if db > -6.0 {
+            Color::from_rgb(230, 190, 60)
+        } else {
+            Color::from_rgb(70, 190, 110)
+        });
+        if (self.input_level.value() - value).abs() >= 0.5 {
+            self.input_level.set_value(value);
+        }
+    }
+
     fn refresh_outputs(&mut self, model: &mut Model) {
         let prior = self
             .output
@@ -1438,18 +1564,26 @@ impl Ui {
             .get(self.audio_input.value().saturating_sub(1) as usize)
             .filter(|_| self.audio_input.value() > 0)
             .cloned();
+        // Release the device before enumerating: some drivers hide devices that are open.
+        model.input_meter = None;
         model.audio_inputs = audio_input::input_devices()
             .unwrap_or_default()
             .into_iter()
             .flat_map(|device| {
                 audio_input::Routing::options(device.channels)
                     .into_iter()
-                    .map(move |routing| (device.name.clone(), routing))
+                    .map(move |routing| (device.name.clone(), device.ordinal, routing))
             })
             .collect();
         self.audio_input.clear();
         self.audio_input.add_choice("Audio input…");
-        for (name, routing) in &model.audio_inputs {
+        for (name, ordinal, routing) in &model.audio_inputs {
+            // Identical interfaces are numbered so they stay distinguishable.
+            let name = if *ordinal > 0 {
+                format!("{name} ({})", ordinal + 1)
+            } else {
+                name.clone()
+            };
             self.audio_input
                 .add_choice(&menu_label(&format!("{name} · {}", routing.label())));
         }
@@ -1457,6 +1591,10 @@ impl Ui {
             prior_audio.and_then(|prior| model.audio_inputs.iter().position(|i| *i == prior));
         self.audio_input
             .set_value(index.map_or(0, |i| i as i32 + 1));
+        if let Err(error) = self.restart_meter(model) {
+            self.status
+                .set_label(&format!("Audio input level unavailable · {error}"));
+        }
         model.inputs = recording::inputs().unwrap_or_default();
         self.midi_input.clear();
         self.midi_input.add_choice("MIDI input…");
@@ -1497,14 +1635,42 @@ fn finish_audio_take(model: &mut Model) -> song::Result<Option<String>> {
     let mut edit = wave::ClipEdit::full(&wave);
     // Non-destructive trim: the count-in and latency stay in the file.
     edit.first = placed.trim_frames.min(edit.last.saturating_sub(1));
+    let clock = model.song.tempo_clock();
+    let target = target.filter(|&index| index < model.song.tracks.len());
+    let punch = model.record_punch.clone().filter(|_| target.is_some());
+    let mut start_micros = placed.start_micros;
+    if let Some(range) = &punch {
+        // Keep only the punch range (plus crossfade margins) of the new take.
+        match punch::take_piece(&edit, wave.rate, start_micros, range) {
+            Some(piece) => {
+                start_micros = piece.start;
+                edit = piece.edit;
+            }
+            None => return discard("The audio take did not reach the punch range."),
+        }
+    }
     let clip = wave::Clip {
-        start: model.song.tempo_clock()(placed.start_micros),
+        start: clock(start_micros),
         wave,
         edit,
     };
     model.checkpoint();
-    let index = match target.filter(|&index| index < model.song.tracks.len()) {
+    let index = match target {
         Some(index) => {
+            if let Some(range) = &punch {
+                // Existing clips are cut around the range so the take replaces them there.
+                let old = std::mem::take(&mut model.song.tracks[index].clips);
+                for existing in old {
+                    let at = tick_time(&clock, existing.start, u64::MAX);
+                    for piece in punch::around(&existing.edit, existing.wave.rate, at, range) {
+                        model.song.tracks[index].clips.push(wave::Clip {
+                            start: clock(piece.start),
+                            wave: existing.wave.clone(),
+                            edit: piece.edit,
+                        });
+                    }
+                }
+            }
             model.song.tracks[index].clips.push(clip);
             index
         }
@@ -1543,6 +1709,40 @@ fn finish_audio_take(model: &mut Model) -> song::Result<Option<String>> {
         status.push_str(" · stopped at the maximum take length");
     }
     Ok(Some(status))
+}
+
+/// An audio-input menu entry: device name, ordinal among same-named devices, channels.
+type AudioChoice = (String, usize, audio_input::Routing);
+
+/// Lists recordings in `folder` that no clip, undo, or redo state refers to.
+/// Only regular files named like takes are considered; links are never followed.
+fn unused_recordings(model: &Model, folder: &Path) -> Vec<(PathBuf, u64)> {
+    let used: std::collections::HashSet<PathBuf> = std::iter::once(&model.song)
+        .chain(&model.undo)
+        .chain(&model.redo)
+        .flat_map(|song| &song.tracks)
+        .flat_map(|track| &track.clips)
+        .map(|clip| clip.wave.path.clone())
+        .collect();
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut unused: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = entry.path().symlink_metadata().ok()?;
+            let take =
+                name.starts_with("Audio take ") && name.to_ascii_lowercase().ends_with(".wav");
+            if !take || !meta.file_type().is_file() {
+                return None;
+            }
+            let path = entry.path().canonicalize().ok()?;
+            (!used.contains(&path)).then_some((path, meta.len()))
+        })
+        .collect();
+    unused.sort();
+    unused
 }
 
 fn menu_label(label: &str) -> String {
@@ -2216,6 +2416,23 @@ fn apply(
                 ui.status.set_label("MIDI tracks exported.");
             }
         }
+        Action::ExportOrc => {
+            if let Some(path) = browse_save("Export ORC", "Digital Orchestrator\t*.orc", "orc") {
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("orc"))
+                {
+                    return Err("Use the .orc extension for Digital Orchestrator export.".into());
+                }
+                let summary = orc_export::export(&model.song, &path)?;
+                ui.status.set_label(&format!(
+                    "ORC exported: {} audio lane(s), {} clip(s), {:.1} s of pooled audio.",
+                    summary.lanes,
+                    summary.clips,
+                    f64::from(summary.pool_frames) / f64::from(orc_export::POOL_RATE)
+                ));
+            }
+        }
         Action::ImportWave | Action::ImportOrcPool => {
             let pool = matches!(action, Action::ImportOrcPool);
             let mut chooser =
@@ -2245,6 +2462,7 @@ fn apply(
                 .map(|clip| (clip.wave.path.clone(), clip.wave.clone()))
                 .collect();
             let mut tracks = Vec::new();
+            let mut pool_note: Option<String> = None;
             for path in paths {
                 let path = path.canonicalize()?;
                 let name = path
@@ -2262,10 +2480,17 @@ fn apply(
                     let origin = tick_time(&clock, model.playhead, duration);
                     let lanes = match orc::layout(&voyl, wave.samples.len() as u32) {
                         Ok(layout) => layout.lanes,
-                        Err(_) => vec![vec![orc::Region {
-                            at: 0,
-                            frames: 0..wave.samples.len() as u32,
-                        }]],
+                        Err(error) => {
+                            // FIX: say why the pool arrived unplaced instead of failing silently.
+                            pool_note = Some(format!(
+                                "{}: placement table unreadable ({error}); whole pool imported.",
+                                path.display()
+                            ));
+                            vec![vec![orc::Region {
+                                at: 0,
+                                frames: 0..wave.samples.len() as u32,
+                            }]]
+                        }
                     };
                     let lanes: Vec<_> = lanes.into_iter().filter(|l| !l.is_empty()).collect();
                     let count = lanes.len();
@@ -2310,11 +2535,14 @@ fn apply(
             model.note_group.clear();
             model.track_view = true;
             model.mixer = false;
-            ui.status.set_label(if pool {
-                "ORC audio imported at the playhead, one track per Digital Orchestrator audio lane."
-            } else {
-                "WAV tracks imported at the playhead."
-            });
+            match pool_note {
+                Some(note) => ui.status.set_label(&note),
+                None => ui.status.set_label(if pool {
+                    "ORC audio imported at the playhead, one track per Digital Orchestrator audio lane."
+                } else {
+                    "WAV tracks imported at the playhead."
+                }),
+            }
         }
         Action::RepeatWave => {
             let mut clip = model.song.tracks[model.track]
@@ -2954,9 +3182,111 @@ fn apply(
                 .filter(|ms| *ms <= 1000)
                 .ok_or("Enter a whole number of milliseconds from 0 to 1000.")?;
             model.input_latency_ms = ms;
+            // IMPROVEMENT: remembered per input device across sessions.
+            let saved = match ui.audio_choice(model) {
+                Some((name, ordinal, _)) => model
+                    .settings
+                    .set(&audio_input::latency_key(&name, ordinal), &ms.to_string())
+                    .map_or_else(
+                        |error| format!(" (not saved: {error})"),
+                        |()| " for this input".into(),
+                    ),
+                None => String::new(),
+            };
             ui.status.set_label(&format!(
-                "Audio takes will be shifted {ms} ms earlier to compensate for input latency."
+                "Audio takes will be shifted {ms} ms earlier{saved}."
             ));
+        }
+        Action::PunchIn | Action::PunchOut => {
+            let at = model.playhead;
+            let bar = 4 * u64::from(model.song.ppq);
+            let setting_in = matches!(action, Action::PunchIn);
+            // A first edge alone spans one bar, ready to be adjusted.
+            let (punch_in, punch_out) = match (setting_in, model.punch) {
+                (true, Some((_, out))) => (at, out),
+                (false, Some((punch_in, _))) => (punch_in, at),
+                (true, None) => (at, at.saturating_add(bar)),
+                (false, None) => (at.saturating_sub(bar), at),
+            };
+            if punch_out <= punch_in {
+                return Err("Punch out must come after punch in.".into());
+            }
+            model.punch = Some((punch_in, punch_out));
+            ui.status.set_label(
+                "Punch range set · Track → Record into selected track replaces only this range",
+            );
+        }
+        Action::PunchClear => {
+            model.punch = None;
+            ui.status.set_label("Punch range cleared.");
+        }
+        Action::AudioInputChanged => {
+            ui.restart_meter(model)?;
+            if ui.audio_choice(model).is_some() {
+                ui.status.set_label(&format!(
+                    "Audio input ready · latency compensation {} ms",
+                    model.input_latency_ms
+                ));
+            }
+        }
+        Action::MeasureLatency => {
+            let (name, ordinal, routing) = ui
+                .audio_choice(model)
+                .ok_or("Choose an audio input to measure.")?;
+            model.playback = None;
+            model.input_meter = None;
+            let device = audio_input::find_input(&name, ordinal)?;
+            let output = ui
+                .audio_device
+                .value()
+                .checked_sub(1)
+                .and_then(|index| model.sound_devices.get(index as usize))
+                .map(|output| &output.device);
+            ui.status
+                .set_label("Measuring latency · listening for the test click…");
+            app::flush();
+            let measured = audio_input::measure_latency(&device.device, routing, output);
+            ui.restart_meter(model)?;
+            let ms = u32::try_from(measured?.div_ceil(1000))
+                .unwrap_or(1000)
+                .min(1000);
+            model.input_latency_ms = ms;
+            model
+                .settings
+                .set(&audio_input::latency_key(&name, ordinal), &ms.to_string())?;
+            ui.status.set_label(&format!(
+                "Measured {ms} ms round-trip latency; new audio takes are shifted to match."
+            ));
+        }
+        Action::CleanRecordings => {
+            let folder = audio_input::take_folder(model.path.as_deref());
+            let unused = unused_recordings(model, &folder);
+            if unused.is_empty() {
+                ui.status.set_label("No unused recordings to clean up.");
+                return Ok(true);
+            }
+            let bytes: u64 = unused.iter().map(|(_, size)| size).sum();
+            let question = format!(
+                "Delete {} unused audio take(s), {:.1} MB, from\n{}?\nTakes used by the project or its undo history are kept.",
+                unused.len(),
+                bytes as f64 / 1_048_576.0,
+                folder.display()
+            );
+            if dialog::choice2_default(&question, "Cancel", "Delete", "") != Some(1) {
+                return Ok(true);
+            }
+            let failed = unused
+                .iter()
+                .filter(|(path, _)| std::fs::remove_file(path).is_err())
+                .count();
+            ui.status.set_label(&if failed == 0 {
+                format!("Deleted {} unused recording(s).", unused.len())
+            } else {
+                format!(
+                    "Deleted {} recording(s); {failed} could not be removed.",
+                    unused.len() - failed
+                )
+            });
         }
         Action::Refresh => {
             model.playback = None;
@@ -3109,12 +3439,7 @@ fn apply(
         }
         Action::Record | Action::RecordSelected => {
             let into_track = matches!(action, Action::RecordSelected);
-            let audio_choice = ui
-                .audio_input
-                .value()
-                .checked_sub(1)
-                .and_then(|index| model.audio_inputs.get(index as usize))
-                .cloned();
+            let audio_choice = ui.audio_choice(model);
             let selected_audio = model.song.tracks[model.track].is_audio();
             if into_track && selected_audio && audio_choice.is_none() {
                 return Err(
@@ -3152,19 +3477,25 @@ fn apply(
                 recording
             };
             let recorder = match &audio_choice {
-                Some((name, routing)) => {
-                    let devices = audio_input::input_devices()?;
-                    let device = devices
-                        .iter()
-                        .find(|device| &device.name == name)
-                        .ok_or("The audio input is no longer available. Refresh Devices.")?;
+                Some((name, ordinal, routing)) => {
+                    // The take reopens the device, so release the level meter first.
+                    model.input_meter = None;
                     let folder = audio_input::take_folder(model.path.as_deref());
-                    Some(audio_input::AudioRecorder::start(
-                        &device.device,
-                        *routing,
-                        &folder,
-                        recording.origin(),
-                    )?)
+                    let started = audio_input::find_input(name, *ordinal).and_then(|device| {
+                        audio_input::AudioRecorder::start(
+                            &device.device,
+                            *routing,
+                            &folder,
+                            recording.origin(),
+                        )
+                    });
+                    match started {
+                        Ok(recorder) => Some(recorder),
+                        Err(error) => {
+                            let _ = ui.restart_meter(model);
+                            return Err(error);
+                        }
+                    }
                 }
                 None => None,
             };
@@ -3176,6 +3507,15 @@ fn apply(
             model.record_target = target;
             model.record_offset = offset;
             model.record_lead = lead;
+            // Punch applies only to overdubs into a track and only if the range is ahead of
+            // or around the start point; a new-take recording ignores it.
+            model.record_punch = model
+                .punch
+                .filter(|_| into_track)
+                .map(|(start, end)| {
+                    tick_time(&clock, start, u64::MAX)..tick_time(&clock, end, u64::MAX)
+                })
+                .filter(|range| range.start < range.end && range.end > offset);
             model.cue = clock(offset);
             model.jump_cue = Some(offset);
             model.playhead = model.cue;
@@ -3234,6 +3574,9 @@ fn apply(
                 let lead = model.record_lead;
                 let audio = finish_audio_take(model);
                 model.record_lead = 0;
+                if let Err(error) = ui.restart_meter(model) {
+                    eprintln!("Audio input level unavailable: {error}");
+                }
                 let audio_status = match audio {
                     Ok(status) => status,
                     Err(error) => Some(format!("Audio take failed: {error}")),
@@ -3258,7 +3601,18 @@ fn apply(
                     }
                     true
                 });
-                let duration = duration.saturating_sub(lead);
+                let mut duration = duration.saturating_sub(lead);
+                let punch = model.record_punch.take();
+                let mut punch_clear = None;
+                if let (Some(range), Some(target)) = (&punch, model.record_target) {
+                    // Only notes played inside the punch range replace the old part.
+                    events = punch::filter_midi(events, model.record_offset, range);
+                    duration = duration.min(range.end.saturating_sub(model.record_offset));
+                    if target < model.song.tracks.len() {
+                        let clock = model.song.tempo_clock();
+                        punch_clear = Some((target, clock(range.start)..clock(range.end)));
+                    }
+                }
                 if events.is_empty() {
                     match &audio_status {
                         Some(status) => ui.status.set_label(status),
@@ -3267,6 +3621,10 @@ fn apply(
                     model.record_target = None;
                 } else {
                     model.checkpoint();
+                    // One undo step: the old notes inside the range go with the new take.
+                    if let Some((target, range)) = punch_clear {
+                        model.song.tracks[target].clear_notes_in(range);
+                    }
                     model.track = model.song.add_recording(
                         duration,
                         events,
@@ -3371,7 +3729,10 @@ fn apply(
                 .ok_or("Link a progression first.")?
                 .enabled;
             model.checkpoint();
-            model.song.accompaniment.as_mut().unwrap().enabled = enabled;
+            // FIX: no unwrap; the checked borrow above is re-checked after the checkpoint.
+            if let Some(group) = model.song.accompaniment.as_mut() {
+                group.enabled = enabled;
+            }
             ui.status.set_label(if enabled {
                 "Accompaniment follows chords."
             } else {
@@ -4050,6 +4411,10 @@ fn main() {
             model.mixer && model.playback.as_ref().is_some_and(|p| p.is_software());
         if model.recording.is_some() {
             let model = &mut *model;
+            if let Some(recorder) = &model.audio_recorder {
+                // The bar also runs during the count-in, before any take audio is kept.
+                ui.show_level(recorder.peek_peak());
+            }
             if let Some(recording) = &model.recording {
                 recording.drain(&mut model.captured);
                 let recorded = recording.elapsed();
@@ -4058,15 +4423,18 @@ fn main() {
                     let interval = model.record_lead / u64::from(model.count_beats);
                     ui.status
                         .set_label(&format!("Count-in · {}", remaining.div_ceil(interval)));
-                } else if let Some(recorder) = &model.audio_recorder {
+                } else if let Some(recorder) = model
+                    .audio_recorder
+                    .as_ref()
+                    // FIX: keep a backing-audio failure visible instead of overwriting it.
+                    .filter(|_| !ui.status.label().starts_with("Recording without backing"))
+                {
                     // Show the input peak so levels can be set while recording.
                     let peak = recorder.take_peak();
-                    let label = if peak >= 1.0 {
-                        "Recording audio · CLIP · Stop to keep the take".to_string()
-                    } else {
-                        let db = 20.0 * peak.max(1e-5).log10();
-                        format!("Recording audio · input {db:.0} dBFS · Stop to keep the take")
-                    };
+                    let label = format!(
+                        "Recording audio · input {} · Stop to keep the take",
+                        audio_input::dbfs(peak)
+                    );
                     if ui.status.label() != label {
                         ui.status.set_label(&label);
                     }
@@ -4114,6 +4482,11 @@ fn main() {
         // Keep the meters live during recording and during the synth's release tail.
         if refresh_meters {
             ui.arrangement.redraw();
+        }
+        if model.recording.is_none() {
+            if let Some(meter) = &model.input_meter {
+                ui.show_level(meter.take_peak());
+            }
         }
         ui.update_music_display(&model);
     }

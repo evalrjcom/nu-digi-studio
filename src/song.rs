@@ -322,6 +322,23 @@ impl Track {
         });
     }
 
+    /// Punch-in: removes notes that start inside `range` and cuts notes still sounding
+    /// at its start, so a punched take replaces exactly that stretch of the part.
+    pub fn clear_notes_in(&mut self, range: std::ops::Range<Tick>) {
+        let notes = self.notes();
+        let mut removed = Vec::new();
+        for note in notes {
+            if range.contains(&note.start) {
+                removed.push(note);
+            } else if note.start < range.start && note.end > range.start {
+                self.events[note.off].0 = range.start;
+            }
+        }
+        // Indexes stay valid until the delete; the stable sort then restores tick order.
+        self.delete_notes(&removed);
+        self.events.sort_by_key(|&(tick, _)| tick);
+    }
+
     pub fn clear_end(&mut self) {
         self.end = 0;
     }
@@ -399,6 +416,19 @@ impl Track {
                 },
                 _ => None,
             })
+    }
+
+    /// Replaces a Voyetra track setting at tick 0 (`FF 7F 03 00 key value…`).
+    /// Settings set later are written first, so call in reverse of the desired order.
+    pub fn set_orc_setting(&mut self, key: u8, value: &[u8]) {
+        self.events.retain(|(tick, event)| {
+            !(*tick == 0
+                && matches!(event, Event::Text(0x7f, bytes) if bytes.starts_with(&[0x03, 0x00, key])))
+        });
+        let mut bytes = Vec::with_capacity(3 + value.len());
+        bytes.extend_from_slice(&[0x03, 0x00, key]);
+        bytes.extend_from_slice(value);
+        self.events.insert(0, (0, Event::Text(0x7f, bytes)));
     }
 
     /// Digital Orchestrator marks its digital-audio lanes with setting 0x14 = 1.
@@ -779,6 +809,52 @@ impl Song {
             // Saturate extreme transport times instead of wrapping back into the song.
             (u128::from(tick) + (target - time) / u128::from(tempo)).min(u128::from(Tick::MAX))
                 as Tick
+        }
+    }
+
+    /// Makes track 0 a note-free conductor, as Digital Orchestrator expects, and gives it
+    /// the conductor settings every known ORC carries. Used on an export copy only.
+    pub fn orc_conductor(&mut self) {
+        if self.tracks.first().is_none_or(Track::has_midi) {
+            let mut conductor = Track::default();
+            if let Some(first) = self.tracks.first_mut() {
+                // Timing meta moves to the conductor; notes, ports and names stay put.
+                let (timing, rest) =
+                    std::mem::take(&mut first.events)
+                        .into_iter()
+                        .partition(|(_, event)| {
+                            matches!(
+                                event,
+                                Event::Meta(
+                                    MetaMessage::Tempo(_)
+                                        | MetaMessage::TimeSignature(..)
+                                        | MetaMessage::KeySignature(..)
+                                        | MetaMessage::SmpteOffset(_)
+                                )
+                            )
+                        });
+                first.events = rest;
+                conductor.events = timing;
+                conductor.end = conductor.events.last().map_or(0, |&(tick, _)| tick);
+            }
+            conductor.rename("Conductor");
+            self.tracks.insert(0, conductor);
+        }
+        let conductor = &mut self.tracks[0];
+        // Reverse order: each setting is inserted at the front.
+        for (key, value) in [
+            (0x0d, &[0x5d][..]),
+            (0x0c, &[0x5b]),
+            (0x1d, &[0, 0]),
+            (0x06, &[6]),
+        ] {
+            let present = conductor.events.iter().any(|(tick, event)| {
+                *tick == 0
+                    && matches!(event, Event::Text(0x7f, bytes) if bytes.starts_with(&[0x03, 0x00, key]))
+            });
+            if !present {
+                conductor.set_orc_setting(key, value);
+            }
         }
     }
 
@@ -1271,6 +1347,21 @@ fn riff_midi(bytes: &[u8]) -> io::Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn punch_clears_notes_starting_inside_and_cuts_notes_held_into_the_range() {
+        let mut track = Track::default();
+        track.add_note(0, 300, 60, 90); // held into the range: cut at 200
+        track.add_note(250, 260, 62, 90); // inside: removed
+        track.add_note(400, 500, 64, 90); // after: kept
+        track.clear_notes_in(200..400);
+        let notes: Vec<_> = track
+            .notes()
+            .iter()
+            .map(|n| (n.start, n.end, n.key))
+            .collect();
+        assert_eq!(notes, vec![(0, 200, 60), (400, 500, 64)]);
+    }
 
     #[test]
     fn wav_snap_uses_meter_beats_and_bar_boundaries() {

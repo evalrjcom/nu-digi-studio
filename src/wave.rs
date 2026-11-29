@@ -25,7 +25,7 @@ pub struct PlaybackClip {
     pub edit: ClipEdit,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipEdit {
     pub first: u32,
     pub last: u32,
@@ -103,12 +103,52 @@ impl ClipEdit {
     }
 }
 
+/// Float sources may exceed full scale; keep that headroom (the master output limits)
+/// but bound it so corrupt files cannot inject huge values into the mix.
+const FLOAT_HEADROOM: f32 = 16.0;
+
+/// Session cache of decoded sources. Entries hold weak references, so audio is freed
+/// when no clip or undo state uses it; size and modification time detect edits on disk.
+type CacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+type CacheEntry = (std::sync::Weak<Wave>, Arc<[u8]>);
+static DECODED: std::sync::Mutex<Vec<(CacheKey, CacheEntry)>> = std::sync::Mutex::new(Vec::new());
+
+fn cache_key(path: &Path) -> Result<CacheKey> {
+    let path = path.canonicalize()?;
+    let meta = std::fs::metadata(&path)?;
+    Ok((path, meta.len(), meta.modified().ok()))
+}
+
+fn cached(key: &CacheKey) -> Option<(Arc<Wave>, Arc<[u8]>)> {
+    let mut entries = DECODED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.retain(|(_, (wave, _))| wave.strong_count() > 0);
+    entries
+        .iter()
+        .find(|(entry, _)| entry == key)
+        .and_then(|(_, (wave, voyl))| Some((wave.upgrade()?, voyl.clone())))
+}
+
+fn remember(key: CacheKey, wave: &Arc<Wave>, voyl: Arc<[u8]>) {
+    let mut entries = DECODED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.retain(|(entry, (wave, _))| wave.strong_count() > 0 && *entry != key);
+    entries.push((key, (Arc::downgrade(wave), voyl)));
+}
+
 impl Wave {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
-        let path = path.canonicalize()?;
-        let file = std::fs::File::open(&path)?;
+        let key = cache_key(path)?;
+        if let Some((wave, _)) = cached(&key) {
+            return Ok(wave);
+        }
+        let file = std::fs::File::open(&key.0)?;
         let reader = hound::WavReader::new(BufReader::new(file))?;
-        Self::decode(path, reader)
+        let wave = Self::decode(key.0.clone(), reader)?;
+        remember(key, &wave, Arc::from([]));
+        Ok(wave)
     }
 
     // An ORC's WAVE form is one pool holding all recorded audio in blocks.
@@ -118,12 +158,21 @@ impl Wave {
     }
 
     pub fn try_orc_pool(path: &Path) -> Result<Option<Arc<Self>>> {
-        Ok(Self::read_orc_pool(path, false)?.map(|(wave, _)| wave))
+        Ok(Self::try_orc_pool_with_cache(path)?.map(|(wave, _)| wave))
     }
 
     /// Reads the pool together with the raw `voyl` chunk (empty when absent).
+    /// A pool already decoded this session is shared instead of decoded again.
     pub fn try_orc_pool_with_cache(path: &Path) -> Result<Option<(Arc<Self>, Vec<u8>)>> {
-        Self::read_orc_pool(path, true)
+        let key = cache_key(path)?;
+        if let Some((wave, voyl)) = cached(&key) {
+            return Ok(Some((wave, voyl.to_vec())));
+        }
+        let found = Self::read_orc_pool(path, true)?;
+        if let Some((wave, voyl)) = &found {
+            remember(key, wave, Arc::from(voyl.as_slice()));
+        }
+        Ok(found)
     }
 
     fn read_orc_pool(path: &Path, want_cache: bool) -> Result<Option<(Arc<Self>, Vec<u8>)>> {
@@ -151,6 +200,9 @@ impl Wave {
                 let end = start + length;
                 let mut format = None;
                 let mut cache = Vec::new();
+                // FIX: `voyl` may follow `data`; remember the audio chunk and decode it
+                // after the scan instead of returning before the placement table is read.
+                let mut audio: Option<(u64, [u8; 8], u32)> = None;
                 while end.saturating_sub(position) >= 8 {
                     file.seek(SeekFrom::Start(position))?;
                     let mut chunk = [0; 8];
@@ -170,29 +222,29 @@ impl Wave {
                             cache = vec![0; size as usize];
                             file.read_exact(&mut cache)?;
                         }
-                        b"data" => {
-                            let (fmt, bytes) =
-                                format.ok_or("Missing or unsupported embedded WAV format.")?;
-                            let riff_size = 20_u32
-                                .checked_add(bytes.len() as u32)
-                                .and_then(|size_of_headers| size_of_headers.checked_add(size))
-                                .ok_or("Embedded WAV is too large.")?;
-                            let mut prefix = Vec::from(*b"RIFF");
-                            prefix.extend(riff_size.to_le_bytes());
-                            prefix.extend(b"WAVE");
-                            prefix.extend(fmt);
-                            prefix.extend(bytes);
-                            prefix.extend(chunk);
-                            let input =
-                                std::io::Cursor::new(prefix).chain(file.take(u64::from(size)));
-                            let wave = Self::decode(path, hound::WavReader::new(input)?)?;
-                            return Ok(Some((wave, cache)));
-                        }
+                        // A second audio chunk is not part of the ORC layout; keep the first.
+                        b"data" if audio.is_none() => audio = Some((position + 8, chunk, size)),
                         _ => {}
                     }
                     position = next + u64::from(size % 2);
                 }
-                return Err("Embedded WAVE has no audio data chunk.".into());
+                let (offset, chunk, size) =
+                    audio.ok_or("Embedded WAVE has no audio data chunk.")?;
+                let (fmt, bytes) = format.ok_or("Missing or unsupported embedded WAV format.")?;
+                let riff_size = 20_u32
+                    .checked_add(bytes.len() as u32)
+                    .and_then(|size_of_headers| size_of_headers.checked_add(size))
+                    .ok_or("Embedded WAV is too large.")?;
+                let mut prefix = Vec::from(*b"RIFF");
+                prefix.extend(riff_size.to_le_bytes());
+                prefix.extend(b"WAVE");
+                prefix.extend(fmt);
+                prefix.extend(bytes);
+                prefix.extend(chunk);
+                file.seek(SeekFrom::Start(offset))?;
+                let input = std::io::Cursor::new(prefix).chain(file.take(u64::from(size)));
+                let wave = Self::decode(path, hound::WavReader::new(input)?)?;
+                return Ok(Some((wave, cache)));
             }
             start = start
                 .checked_add(length + length % 2)
@@ -244,7 +296,7 @@ impl Wave {
                 read(Box::new(move || {
                     let value = input.next().ok_or_else(missing)??;
                     Ok(if value.is_finite() {
-                        value.clamp(-1., 1.)
+                        value.clamp(-FLOAT_HEADROOM, FLOAT_HEADROOM)
                     } else {
                         0.
                     })

@@ -343,10 +343,11 @@ impl Keyboard {
             // Keep audition voices separate from the song's transport and export.
             let stream =
                 audio::Playback::software(Some(font), timeline, true, device, levels, true)?;
+            // FIX: report a missing audition input as an error instead of panicking the UI.
             let sender = stream
                 .notes
                 .as_ref()
-                .expect("software audition input")
+                .ok_or("The software synthesizer has no audition input.")?
                 .clone();
             for (cc, value) in [
                 (0, track.setting(Some(0))),

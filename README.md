@@ -1,4 +1,4 @@
-# Nu-Digi-Studio 0.9.5
+# Nu-Digi-Studio 0.9.7
 
 Nu-Digi-Studio is a lightweight desktop MIDI and audio studio in Rust and FLTK. Arrange MIDI and WAV clips, audition instruments on a virtual piano, and export a stereo mix. You can also route the arrangement to an external MIDI device.
 
@@ -52,6 +52,10 @@ For longer songs, set **First beat** to move horizontally and **Top key** to cha
 When an ORC contains an embedded WAVE form, **File → Open** places its audio exactly where Digital Orchestrator played it. The private `voyl` chunk divides the audio pool into blocks and stores, for each audio track, the sequence of silences and blocks from the start of the song. The importer reads that table and puts each clip on its designated audio track, such as *Clean Gtr*, *Dirt Gtr*, and *Lead Gtr*, at its recorded time to the sample. Blocks that continue one recording become one clip, so a part with gaps appears as several clips on the same track. If the file has more audio lanes than audio tracks, the extra lanes get **ORC audio lane N** tracks. Each lane's ORC volume and pan carry over to the track mixer. If the placement table cannot be read, the whole pool is put on one **ORC audio pool** track at the start and the status line says so. Clips are trimmed views of the shared pool, so no audio is copied.
 
 **File → Import ORC Audio Pool** adds an ORC's audio to an existing project at the playhead, one track per audio lane, keeping the clips' relative timing. Save edits as a separate `.nds` project and keep the original ORC available for playback of its referenced audio.
+
+### Digital Orchestrator export
+
+**File → Export ORC (Digital Orchestrator)…** writes a `.orc` in the same layout Digital Orchestrator saves: a RIFF MIDI sequence followed by a WAVE form whose `voyl` table places the audio. Every audio track becomes a Voyetra audio lane, keeping its name, volume, and pan. Each clip is rendered with its trim, fades, gain, and envelope, mixed to mono, and resampled to 16-bit 44.1 kHz into the shared pool. A lane plays one clip at a time, so a clip that overlaps the next one ends where the next one starts. Audio on a track that also holds notes goes to a new *‹track› audio* lane, because Digital Orchestrator lanes hold no notes. If track 1 holds notes, a *Conductor* track is added first, carrying the tempo, meter, and key. An ORC holds up to about 100 minutes of pooled audio. A failed export leaves any existing file untouched. Exports of the bundled test songs reopen with every clip on the same lane within one tick.
 
 ## Sound Blaster and MIDI routing
 
@@ -115,6 +119,21 @@ With a MIDI input also selected, MIDI and audio record together. With only an au
 
 Takes are saved in a *‹project name› Audio* folder beside a saved project, or in *Nu-Digi-Studio Recordings* in your home folder before the first save. Existing files are never overwritten. Use **Playback → Audio input latency…** to shift new takes earlier by the interface's round-trip latency in milliseconds. The capture thread never waits on the disk. If the disk falls behind, the status line reports the number of dropped frames. A take stops growing at 32 million frames, which is about 11 minutes at 48 kHz.
 
+The thin bar under the audio input selector is a live input meter. It runs whenever an input is selected, including before recording and during the count-in, so levels can be set before the take starts. It turns yellow above −6 dBFS and red at full scale.
+
+**Playback → Audio input latency…** is remembered for each input device. Devices are identified by name and by their position among devices with the same name, so two identical interfaces keep separate values. **Playback → Measure audio input latency** plays a short click on the selected output and listens for it on the selected input. Connect the output to the input, or hold the microphone near a speaker. The measured round trip is saved as that device's latency. Settings are stored in `settings.txt` in the per-user configuration folder, which is written atomically.
+
+**File → Clean Up Unused Recordings…** lists *Audio take* WAVs in the project's recordings folder that no clip uses, including clips in undo and redo history. Files are deleted only after you confirm. Links are never followed. WAVs recorded as 32-bit float keep values above full scale when reopened, up to ±16. The master output still limits playback.
+
+### Punch in and out
+
+Place the playhead and choose **Track → Punch → Set Punch In at Playhead**, then **Set Punch Out at Playhead**. If you set only one edge, the range defaults to one bar. The range is shown in red on the ruler. **Record into selected track** then starts from the playhead, so you can begin before the range to play along, but only material inside the range replaces the track:
+
+- **MIDI.** Notes that start inside the range are kept. A note still held at punch-out is released there. Old notes that start inside the range are removed, and old notes held into the range are shortened. This happens only if the take has notes, so an empty pass changes nothing.
+- **Audio.** The new clip is trimmed to the range. Existing clips on the track are split around it. Each edge gets a 10 ms crossfade, so the joins do not click. The recorded file stays whole, so you can widen a trim later.
+
+Recording does not stop at punch-out. The whole punch is one undo step. **Clear Punch Range** returns to normal overdubbing.
+
 Toggle **Metronome** before or during playback or recording. Use the pattern selector to choose **Click**, **Rock**, **Four-on-floor**, **Hip-hop**, or **Shuffle**. The patterns follow the song tempo and repeat every four beats. On an empty project, enable Metronome and press Play to audition four bars, or enable Loop to keep them repeating. The click uses the selected playback output and stays out of MIDI saves and WAV exports. With the metronome enabled, recording provides up to one hour of click past the starting position.
 
 ## Count-in and harmony
@@ -137,6 +156,7 @@ The chord ruler above each beat ruler shows detected chord changes at their musi
 
 - Use **Edit → Harmony** at the playhead to generate chord voicings, arpeggios, or bass notes over detected chords. Enter the length in quarter-note beats, octave, inversion, and velocity. Arpeggios use the piano-roll snap subdivision. Confirm the note count to insert editable MIDI notes as one undoable edit.
 - Use **Edit → Piano Roll → Toggle Ghost Notes** to display notes from other tracks as a guide.
+- Opening a project that refers to audio outside its own folder asks once before loading that audio. A refusal cancels opening, so a downloaded project cannot silently read other files on your computer. The answer is remembered for that project. Repeated opens of the same WAV or ORC in one session reuse the decoded audio rather than decoding it again.
 - **File → Save Project with Media** creates a portable copy with one copy of each source file in a companion folder. Move the project and folder together.
 
 
