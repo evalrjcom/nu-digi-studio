@@ -1,4 +1,4 @@
-# Nu-Digi-Studio 0.10.1
+# Nu-Digi-Studio 0.11.0
 
 Nu-Digi-Studio is a lightweight desktop MIDI and audio studio in Rust and FLTK. Compose in a chord-aware piano roll, record from a microphone or audio interface with punch in/out, arrange MIDI and WAV clips, render through VST plug-ins, audition instruments on a virtual piano, and export a stereo mix. You can also route the arrangement to an external MIDI device.
 
@@ -40,7 +40,9 @@ Use the tool selector below the piano roll in Split View or Full Piano Roll.
 
 ### Compose from detected chords
 
-Select a melodic track for the new notes and click below a detected chord with **Chord tone**, **Chord shape**, **1st inversion**, **Arp up**, or **Arp down**. The generated notes appear as an outlined preview. Set the rhythm (snap grid or triplet) or voicing (close or octave spread) in **Edit → Piano Roll**, then click again for a new preview. Click **Commit pattern** to add the MIDI notes, or press **Esc** to discard them. Generated notes stop at the next chord boundary. Switching tracks or editing the song discards an uncommitted preview.
+Select a melodic track for the new notes and click below a detected chord with **Chord tone**, **Chord shape**, **1st inversion**, **Arp up**, **Arp down**, or **Strum**. The generated notes appear as an outlined preview. Set the rhythm (snap grid or triplet) or voicing (close or octave spread) in **Edit → Piano Roll**, then click again for a new preview. Click **Commit pattern** to add the MIDI notes, or press **Esc** to discard them. Generated notes stop at the next chord boundary. Switching tracks or editing the song discards an uncommitted preview.
+
+**Strum** lays guitar-style strokes across the range you drag: one stroke per snap step, alternating down (low to high) and up (high to low). Each voice lands a 1/32 beat after the last and plays a little softer, and upstrokes are slightly softer than downstrokes.
 
 To reuse a motif, select notes and copy them with **Ctrl+C**, switch to the destination track, then choose **Fit motif**. Click to fit it once or drag across a range to repeat it. The preview keeps the motif's rhythm and velocity, moves each attack to the nearest tone of the detected chord, and leaves gaps where no chord is detected.
 
@@ -145,6 +147,10 @@ In **Track Mixer**, drag the Reverb, Chorus, or Delay slider on an individual tr
 
 ## Recording and metronome
 
+### Live arpeggiator
+
+Choose **Playback → Live Arpeggiator** to arpeggiate the keys you hold on a hardware MIDI controller. **Up**, **Down** and **Up-Down** cycle through the held keys. **Chord Follow** plays the detected chord at the playhead, voiced upward from the lowest held key, and changes chord as playback moves. Set **Rate** (eighths, sixteenths, sixteenth triplets or thirty-seconds at the song tempo) and **Octaves** (1–3). Takes record the arpeggiated notes. Choose **Off** to play the controller normally.
+
 Select a track and press **Ctrl+R** or choose **Track → Record into selected track** to overdub from the playhead. The red Record button starts a separate take from the beginning. Select a MIDI input for hardware capture, or leave the selector on **No MIDI controller** to open and record the virtual piano. Press **Stop** to keep the take. **Escape** also stops a take from the virtual piano window.
 
 ### Microphone and audio-interface recording
@@ -213,6 +219,8 @@ The link and part settings are stored in NDS version 3. The editor supports one 
 Choose **File → New Song from Progression…**. Pick one of 25 presets or enter your own sequence in Roman numerals or chord names, including slash bass notes such as `C/E`. Roman numerals use major-scale degrees relative to the chosen tonic, with explicit accidentals for borrowed chords. Use spaces, commas or bars between chords. Each chord occupies one 4/4 bar.
 
 Choose a tonic and one of ten styles, from Pop and Rock to Jazz swing, Reggae and Latin, then set BPM and repeats. The wizard creates editable MIDI tracks for drums, bass, pad, arpeggio, and rhythm keys. The style sets the groove, rhythm, and General MIDI patches, and the key signature follows the tonic quality after the opening chord.
+
+Click **Suggest** beside the chord sequence for likely next chords. Suggestions follow functional harmony from the last chord: secondary dominants resolve down a fifth, and a minor opening chord switches to minor-key moves. They use the same notation you typed. Pick one to append it.
 
 ### New song from a genre template
 
