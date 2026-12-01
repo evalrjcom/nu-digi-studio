@@ -585,8 +585,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "nu-digi-studio"
-version = "0.9.12"
+name = "nu-digi-core"
+version = "0.2.0"
+source = "git+https://github.com/evalrjcom/nu-digi-core?tag=v0.2.0#4e504048ae890819ce750145c9f324cb3c5ba909"
 dependencies = [
  "cpal",
  "fltk",
@@ -595,6 +596,13 @@ dependencies = [
  "midly",
  "rustysynth",
  "tempfile",
+]
+
+[[package]]
+name = "nu-digi-studio"
+version = "0.11.0"
+dependencies = [
+ "nu-digi-core",
 ]
 
 [[package]]
