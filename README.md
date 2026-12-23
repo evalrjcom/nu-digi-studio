@@ -1,6 +1,8 @@
-# Nu-Digi-Studio 0.11.0
+# Nu-Digi-Studio 0.12.0
 
 Nu-Digi-Studio is a lightweight desktop MIDI and audio studio in Rust and FLTK. Compose in a chord-aware piano roll, record from a microphone or audio interface with punch in/out, arrange MIDI and WAV clips, render through VST plug-ins, audition instruments on a virtual piano, and export a stereo mix. You can also route the arrangement to an external MIDI device.
+
+Press **F1** (**Help → Keyboard Shortcuts**) for the keyboard and mouse controls. **Esc** discards a chord preview; it does not close the app.
 
 [Download a build from GitHub Actions](https://github.com/evalrjcom/nu-digi-studio/actions/workflows/build.yml).
 
