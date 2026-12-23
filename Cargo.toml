@@ -1,6 +1,6 @@
 [package]
 name = "nu-digi-studio"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "Lightweight MIDI and WAV studio with SoundFont playback"
 publish = false
@@ -8,4 +8,4 @@ publish = false
 [dependencies]
 # Shared engine and UI. Bump rev (or a tag) here to pick up core releases; for
 # side-by-side work use the --config patch shown in the README.
-nu-digi-core = { git = "https://github.com/evalrjcom/nu-digi-core", tag = "v0.2.0" }
+nu-digi-core = { git = "https://github.com/evalrjcom/nu-digi-core", tag = "v0.3.0" }
