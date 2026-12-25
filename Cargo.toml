@@ -8,4 +8,4 @@ publish = false
 [dependencies]
 # Shared engine and UI. Bump rev (or a tag) here to pick up core releases; for
 # side-by-side work use the --config patch shown in the README.
-nu-digi-core = { git = "https://github.com/evalrjcom/nu-digi-core", tag = "v0.3.0" }
+nu-digi-core = { git = "https://github.com/evalrjcom/nu-digi-core", rev = "b4703de906188df6b4036f7f0c112a2c07985de9" }
