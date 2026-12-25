@@ -587,7 +587,7 @@ dependencies = [
 [[package]]
 name = "nu-digi-core"
 version = "0.2.0"
-source = "git+https://github.com/evalrjcom/nu-digi-core?tag=v0.2.0#4e504048ae890819ce750145c9f324cb3c5ba909"
+source = "git+https://github.com/evalrjcom/nu-digi-core?rev=ed3b0897904bb40c45a2d54918b8a4c348199988#ed3b0897904bb40c45a2d54918b8a4c348199988"
 dependencies = [
  "cpal",
  "fltk",
